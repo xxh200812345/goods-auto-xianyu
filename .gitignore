@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Local Data & Media (防止个人谷子照片与库存数据上传至 GitHub)
+data/raw_photos/*
+!data/raw_photos/.gitkeep
+data/cropped/*
+!data/cropped/.gitkeep
+data/exports/*
+!data/exports/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+*.csv
+*.xlsx
+
+# Logs & IDE
+logs/
+*.log
+.vscode/
+.idea/
+.DS_Store

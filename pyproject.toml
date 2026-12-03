@@ -1,0 +1,25 @@
+[project]
+name = "goods-auto-xianyu"
+version = "0.1.0"
+description = "谷子自动识别整理、跨平台查价与华为P40闲鱼真机批量上架工具"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "uiautomator2>=3.0.0",
+    "pillow>=10.0.0",
+    "opencv-python>=4.9.0",
+    "pyzbar>=0.1.9",
+    "pandas>=2.2.0",
+    "openai>=1.30.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.1",
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+web-review = [
+    "streamlit>=1.35.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
