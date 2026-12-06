@@ -19,7 +19,7 @@ from src.identifier.dedup import deduplicate_crops, list_dedup_backends
 from src.identifier.detectors import create_detector, list_backends
 from src.identifier.refiner import OllamaRefiner
 from src.identifier.service import IdentifierService, _expand_image_paths
-from src.identifier.vision import OllamaVisionIdentifier
+from src.identifier.vision import OllamaVisionIdentifier, create_vision_identifier
 from src.pricing.cli import render_summary
 from src.pricing.service import PriceService
 from src.publisher.device import discover_or_connect, dump_ui_hierarchy, list_connected_devices
@@ -178,9 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "identify":
             vision = None
             if not args.no_vision:
-                candidate_vision = OllamaVisionIdentifier()
-                if candidate_vision.is_available():
-                    vision = candidate_vision
+                vision = create_vision_identifier()
             refiner = None
             if not args.no_refiner:
                 candidate_refiner = OllamaRefiner()

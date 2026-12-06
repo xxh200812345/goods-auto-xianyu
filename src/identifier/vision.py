@@ -1,7 +1,8 @@
-"""本地视觉模型识图模块（默认走本机 RTX 4090 Ollama qwen2.5vl:7b，零云端 Token）。"""
+"""视觉模型识图模块：支持本地 Ollama（RTX 4090 零费用）与云端 OpenAI 兼容多模态 API（无显卡轻装版）。"""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -11,8 +12,12 @@ import httpx
 
 from src.identifier.preprocess import compress_image_to_base64
 
+logger = logging.getLogger("goods.vision")
+
 DEFAULT_OLLAMA_BASE = "http://localhost:11434"
 DEFAULT_VISION_MODEL = "qwen2.5vl:7b"
+DEFAULT_OPENAI_VISION_BASE = "https://api.openai.com/v1"
+DEFAULT_OPENAI_VISION_MODEL = "gpt-4o-mini"
 
 VISION_PROMPT = """你是二次元谷子（动画/游戏/VTuber周边）图像识别助手。请仔细读取图片里的文字、角色外观、包装和商品形态，只输出一个合法 JSON 对象，字段说明如下：
 - is_group_photo: 布尔值，图中是否包含多件不同周边
@@ -91,6 +96,118 @@ class OllamaVisionIdentifier:
         finally:
             if own:
                 http.close()
+
+
+class OpenAIVisionIdentifier:
+    """云端 OpenAI 兼容多模态 Vision API 适配器（支持 GPT-4o-mini / Qwen-VL / Gemini / 硅基流动等，无独显可用）。"""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        max_side: int = 1024,
+        jpeg_quality: int = 82,
+        timeout: float = 90.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = (
+            base_url
+            or os.getenv("VISION_API_BASE")
+            or os.getenv("CROP_OPENAI_BASE_URL")
+            or os.getenv("LLM_API_BASE")
+            or DEFAULT_OPENAI_VISION_BASE
+        ).rstrip("/")
+        self.api_key = (
+            api_key
+            or os.getenv("VISION_API_KEY")
+            or os.getenv("CROP_OPENAI_API_KEY")
+            or os.getenv("LLM_API_KEY")
+            or ""
+        ).strip()
+        self.model = (
+            model
+            or os.getenv("VISION_MODEL")
+            or os.getenv("CROP_OPENAI_MODEL")
+            or os.getenv("LLM_MODEL")
+            or DEFAULT_OPENAI_VISION_MODEL
+        ).strip()
+        self.max_side = max_side
+        self.jpeg_quality = jpeg_quality
+        self._timeout = timeout
+        self._client = client
+
+    def is_available(self) -> bool:
+        return bool(self.api_key and not self.api_key.startswith("your_"))
+
+    def analyze_image(self, image_path: str | Path) -> dict[str, Any]:
+        if not self.is_available():
+            raise RuntimeError("云端 Vision API 未配置有效 VISION_API_KEY / LLM_API_KEY")
+        b64 = compress_image_to_base64(
+            image_path,
+            max_side=self.max_side,
+            quality=self.jpeg_quality,
+        )
+        payload = {
+            "model": self.model,
+            "temperature": 0.1,
+            "max_tokens": 450,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": VISION_PROMPT},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                }
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        own = self._client is None
+        http = self._client or httpx.Client(timeout=self._timeout)
+        try:
+            resp = http.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+            choices = data.get("choices") or []
+            raw_text = ""
+            if choices:
+                msg = choices[0].get("message") or {}
+                raw_text = str(msg.get("content") or "").strip()
+            parsed = _parse_json_lenient(raw_text)
+            return _normalize_vision_output(parsed)
+        finally:
+            if own:
+                http.close()
+
+
+def create_vision_identifier(
+    provider: str | None = None,
+) -> OllamaVisionIdentifier | OpenAIVisionIdentifier | None:
+    """按配置自动选择视觉后端：auto（优先本地 Ollama，不可用回退云端 OpenAI）| ollama | openai | none。"""
+    mode = (provider or os.getenv("VISION_PROVIDER") or "auto").strip().lower()
+    if mode in ("none", "off", "disabled"):
+        return None
+    if mode == "openai":
+        v = OpenAIVisionIdentifier()
+        return v if v.is_available() else None
+    if mode == "ollama":
+        v = OllamaVisionIdentifier()
+        return v if v.is_available() else None
+
+    # auto: 优先本机零费用 Ollama，未启动时自动回退云端 OpenAI 兼容 API
+    ollama_v = OllamaVisionIdentifier()
+    if ollama_v.is_available():
+        logger.info("Vision backend selected: ollama (%s)", ollama_v.model)
+        return ollama_v
+    cloud_v = OpenAIVisionIdentifier()
+    if cloud_v.is_available():
+        logger.info("Vision backend fallback: openai (%s @ %s)", cloud_v.model, cloud_v.base_url)
+        return cloud_v
+    return None
 
 
 def _parse_json_lenient(text: str) -> dict[str, Any]:
