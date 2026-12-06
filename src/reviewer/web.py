@@ -54,8 +54,10 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
             st.info(ref_txt)
 
             default_price = float(item.get("final_price") or item.get("suggested_price") or 0.0)
-            p_col, b1, b2 = st.columns([1.2, 1, 1])
-            final_price = p_col.number_input("最终上架价 (RMB)", min_value=0.0, step=1.0, value=default_price, key=f"price_{iid}")
+            default_qty = max(1, int(item.get("quantity") or 1))
+            q_col, p_col, b1, b2 = st.columns([0.8, 1.2, 1, 1])
+            qty_val = int(q_col.number_input("数量", min_value=1, step=1, value=default_qty, key=f"qty_{iid}"))
+            final_price = p_col.number_input("最终单价 (RMB)", min_value=0.0, step=1.0, value=default_price, key=f"price_{iid}")
 
             if b1.button("批准上架", key=f"approve_{iid}", type="primary", use_container_width=True):
                 fields = {
@@ -63,6 +65,7 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                     "series_name": series_val,
                     "character_name": char_val,
                     "category": cat_val,
+                    "quantity": qty_val,
                     "title": title_val[:30],
                     "description": desc_val,
                     "final_price": final_price,
@@ -86,13 +89,17 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
 
 def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any]]) -> None:
     gid = group["id"]
-    child_sum = round(sum(float(c.get("suggested_price") or 0.0) for c in children), 1)
+    total_pieces = sum(max(1, int(c.get("quantity") or 1)) for c in children)
+    child_sum = round(
+        sum(float(c.get("suggested_price") or 0.0) * max(1, int(c.get("quantity") or 1)) for c in children),
+        1,
+    )
     set_price = float(group.get("final_price") or group.get("suggested_price") or child_sum or 0.0)
 
     with st.container(border=True):
         st.subheader(
             f"Group #{gid} [{group.get('item_type')}] — {group.get('title') or '(未命名合照)'} "
-            f"（共 {len(children)} 个子单品）"
+            f"（去重后 {len(children)} 款 / 共 {total_pieces} 件）"
         )
         c_img, c_meta = st.columns([1, 2.2])
         with c_img:
@@ -106,7 +113,7 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
         with c_meta:
             m1, m2, m3 = st.columns(3)
             m1.metric("Set 整套建议价", f"¥{group.get('suggested_price') or '-'}")
-            m2.metric(f"拆单合计建议价 ({len(children)}件)", f"¥{child_sum}" if child_sum > 0 else "-")
+            m2.metric(f"拆单合计建议价 ({total_pieces}件)", f"¥{child_sum}" if child_sum > 0 else "-")
             diff = round(child_sum - float(group.get("suggested_price") or 0.0), 1) if (child_sum and group.get("suggested_price")) else 0.0
             m3.metric("拆单 - 整套差价", f"{diff:+.1f} 元" if diff else "-")
 
@@ -122,10 +129,10 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
         child_prices: dict[int, float] = {}
         child_edits: dict[int, dict[str, Any]] = {}
 
-        with st.expander(f"查看 / 勾选子单品明细（{len(children)} 件）", expanded=True):
+        with st.expander(f"查看 / 勾选子单品明细（{len(children)} 款 / 共 {total_pieces} 件）", expanded=True):
             for ch in children:
                 cid = ch["id"]
-                cc1, cc2, cc3, cc4, cc5 = st.columns([0.5, 0.8, 1.5, 1.8, 1.1])
+                cc1, cc2, cc3, cc4, cc5, cc6 = st.columns([0.5, 0.8, 1.3, 1.8, 0.75, 1.0])
                 checked = cc1.checkbox(f"#{cid}", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
                 c_imgs = ch.get("image_paths") or []
                 if c_imgs:
@@ -134,12 +141,20 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
                         cc2.image(c_bytes, use_container_width=True)
                 c_char = cc3.text_input("角色", value=ch.get("character_name") or "", key=f"c_char_{cid}")
                 c_title = cc4.text_input("单品标题", value=ch.get("title") or "", max_chars=30, key=f"c_title_{cid}")
+                c_qty = int(
+                    cc5.number_input("数量", min_value=1, step=1, value=max(1, int(ch.get("quantity") or 1)), key=f"c_qty_{cid}")
+                )
                 c_default_p = float(ch.get("final_price") or ch.get("suggested_price") or 0.0)
-                c_price = cc5.number_input("单价", min_value=0.0, step=1.0, value=c_default_p, key=f"c_price_{cid}")
+                c_price = cc6.number_input("单价", min_value=0.0, step=1.0, value=c_default_p, key=f"c_price_{cid}")
                 if checked:
                     selected_ids.append(cid)
                     child_prices[cid] = c_price
-                child_edits[cid] = {"character_name": c_char, "title": c_title[:30], "series_name": g_series}
+                child_edits[cid] = {
+                    "character_name": c_char,
+                    "title": c_title[:30],
+                    "series_name": g_series,
+                    "quantity": c_qty,
+                }
 
         b_set, b_split = st.columns(2)
         if b_set.button("按整套出 (Set 批准，子项跳过)", key=f"btn_set_{gid}", type="primary", use_container_width=True):

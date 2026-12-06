@@ -39,7 +39,7 @@ JSON_FIELDS = ("image_paths", "raw_candidates")
 UPDATABLE_FIELDS = {
     "batch_id", "image_paths", "jan_code", "raw_candidates", "ip_name",
     "series_name", "character_name", "category", "parent_id", "item_type",
-    "sell_mode", "condition", "title", "description",
+    "sell_mode", "quantity", "condition", "title", "description",
     "ref_price_min", "ref_price_max", "suggested_price", "final_price",
     "xianyu_item_url", "error_msg",
 }
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS items (
     parent_id INTEGER REFERENCES items(id),
     item_type TEXT NOT NULL DEFAULT 'single',
     sell_mode TEXT NOT NULL DEFAULT 'undecided',
+    quantity INTEGER NOT NULL DEFAULT 1,
     condition TEXT,
     title TEXT,
     description TEXT,
@@ -94,6 +95,7 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("parent_id", "INTEGER"),
     ("item_type", "TEXT NOT NULL DEFAULT 'single'"),
     ("sell_mode", "TEXT NOT NULL DEFAULT 'undecided'"),
+    ("quantity", "INTEGER NOT NULL DEFAULT 1"),
 )
 
 

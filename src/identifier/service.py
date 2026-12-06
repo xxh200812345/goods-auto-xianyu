@@ -35,6 +35,9 @@ class IdentifierService:
         crop_backend: str | None = None,
         enable_char_gallery: bool = True,
         char_gallery_root: str | Path = Path("data") / "char_gallery",
+        dedup_children: bool = True,
+        dedup_backend: str | None = None,
+        dedup_threshold: float = 0.79,
     ) -> None:
         self.lens = lens or GoogleLensAdapter()
         self.llm = llm or LLMCleaner()
@@ -45,6 +48,9 @@ class IdentifierService:
         self.crop_backend = crop_backend
         self.enable_char_gallery = enable_char_gallery
         self.char_gallery_root = Path(char_gallery_root)
+        self.dedup_children = dedup_children
+        self.dedup_backend = dedup_backend
+        self.dedup_threshold = dedup_threshold
         self._gallery_matchers: dict[str, Any] = {}
 
     def _match_character_gallery(self, image_path: Path | None, ip_scope: str | None) -> list[dict[str, Any]]:
@@ -274,7 +280,7 @@ class IdentifierService:
         updated_item = models.get_item(conn, item_id)
         assert updated_item is not None
 
-        # 6. Set-First -> 切单品 -> 子项继承父组上下文逐件识别
+        # 6. Set-First -> 切单品 -> 单图内同柄去重（合并复数并记录 quantity） -> 子项继承父组上下文逐件识别
         if (
             split_groups
             and parent_context is None
@@ -284,16 +290,45 @@ class IdentifierService:
             and not models.list_children(conn, item_id)
         ):
             batch = updated_item.get("batch_id") or datetime.now().strftime("%Y%m%d_%H%M%S")
+            crop_dir = self.cropped_root / batch / f"item_{item_id}"
             try:
                 cropped = crop_goods_photo(
                     primary_img,
-                    self.cropped_root / batch,
+                    crop_dir,
                     backend=self.crop_backend,
                 )
             except Exception:
                 cropped = [primary_img]
 
             if len(cropped) > 1:
+                unique_entries: list[tuple[Path, int]] = [(Path(p), 1) for p in cropped]
+                if self.dedup_children:
+                    try:
+                        from src.identifier.dedup import deduplicate_crops
+
+                        dedup_out = crop_dir / "_dedup"
+                        effective_dedup_backend = self.dedup_backend or (
+                            "phash" if self.crop_backend == "opencv" else None
+                        )
+                        manifest = deduplicate_crops(
+                            crop_dir,
+                            dedup_out,
+                            scope="per_photo",
+                            backend=effective_dedup_backend,
+                            threshold=self.dedup_threshold,
+                            save_gallery=False,
+                        )
+                        clusters = manifest.get("clusters") or []
+                        dedup_entries = [
+                            (Path(c["representative"]), max(1, int(c.get("count", 1))))
+                            for c in clusters
+                            if c.get("representative")
+                        ]
+                        if dedup_entries:
+                            unique_entries = dedup_entries
+                    except Exception:
+                        pass
+
                 child_ctx: dict[str, Any] = {
                     "parent_id": item_id,
                     "ip_name": updated_item.get("ip_name") or effective_ip_scope or "",
@@ -302,13 +337,14 @@ class IdentifierService:
                     child_ctx["series_name"] = updated_item.get("series_name") or ""
                     child_ctx["category"] = updated_item.get("category") or ""
 
-                for c_path in cropped:
+                for c_path, qty in unique_entries:
                     child_id = models.add_item(
                         conn,
                         [str(c_path)],
                         batch_id=batch,
                         parent_id=item_id,
                         item_type="set_child",
+                        quantity=qty,
                         ip_name=child_ctx["ip_name"] or None,
                         series_name=child_ctx.get("series_name") or None,
                     )

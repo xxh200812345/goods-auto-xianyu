@@ -46,6 +46,7 @@ def export_approved_pack(
             "item_type": item.get("item_type") or "single",
             "sell_mode": item.get("sell_mode") or "single",
             "parent_id": item.get("parent_id"),
+            "quantity": max(1, int(item.get("quantity") or 1)),
             "ip_name": item.get("ip_name") or "",
             "series_name": item.get("series_name") or "",
             "character_name": item.get("character_name") or "",
@@ -61,8 +62,8 @@ def export_approved_pack(
 
         md_lines.extend(
             [
-                f"## #{rec['id']} {rec['title']}",
-                f"- **价格**：`¥{rec['final_price']}`（参考建议价：¥{rec['suggested_price']}）",
+                f"## #{rec['id']} {rec['title']}" + (f" ×{rec['quantity']}" if rec["quantity"] > 1 else ""),
+                f"- **单价**：`¥{rec['final_price']}`（参考建议价：¥{rec['suggested_price']}） | **数量**：`×{rec['quantity']}`",
                 f"- **四元组**：IP `{rec['ip_name']}` | 柄名 `{rec['series_name']}` | 角色 `{rec['character_name']}` | 品类 `{rec['category']}`",
                 f"- **出物方式**：`{rec['sell_mode']}` | **图片**：`{rec['images'] or '无'}`",
                 "```text",
@@ -78,6 +79,7 @@ def export_approved_pack(
         "item_type",
         "sell_mode",
         "parent_id",
+        "quantity",
         "ip_name",
         "series_name",
         "character_name",

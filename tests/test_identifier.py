@@ -308,3 +308,82 @@ def test_cli_gallery_parser():
     assert args.action == "build"
     assert args.ip_scope == "学マス"
     assert args.per_char == 5
+
+
+def test_group_split_dedup_records_quantity_and_exports(tmp_path: Path):
+    from src.reviewer.exporter import export_approved_pack
+
+    conn = models.connect(tmp_path / "qty.db")
+    # 构造含 2 个相同蓝圆吧唧 + 1 个不同绿红方块的合照
+    canvas = np.full((600, 900, 3), 245, dtype=np.uint8)
+    cv2.circle(canvas, (150, 300), 95, (200, 80, 40), -1)
+    cv2.circle(canvas, (450, 300), 95, (200, 80, 40), -1)
+    canvas[200:400, 670:850] = (40, 210, 60)
+    canvas[300:400, 670:850] = (30, 60, 220)
+    photo = tmp_path / "group_dup.jpg"
+    ok, buf = cv2.imencode(".jpg", canvas)
+    assert ok
+    buf.tofile(str(photo))
+
+    class _FakeVision:
+        model = "fake-vl"
+
+        def analyze_image(self, path: Path) -> dict:
+            if path == photo:
+                return {
+                    "is_group_photo": True,
+                    "item_count": 3,
+                    "ip_name_cn": "学园偶像大师",
+                    "ip_name_jp": "学園アイドルマスター",
+                    "character_name": "",
+                    "category": "吧唧",
+                    "condition": "全新未拆",
+                    "ocr_text": "",
+                    "search_keyword_jp": "学園アイドルマスター 缶バッジ セット",
+                    "title_cn": "学マス 吧唧 3件套",
+                }
+            return {
+                "is_group_photo": False,
+                "item_count": 1,
+                "ip_name_cn": "学园偶像大师",
+                "ip_name_jp": "学園アイドルマスター",
+                "character_name": "花海咲季",
+                "category": "吧唧",
+                "condition": "全新未拆",
+                "ocr_text": "",
+                "search_keyword_jp": "学園アイドルマスター 花海咲季 缶バッジ",
+                "title_cn": "学マス 花海咲季 吧唧",
+            }
+
+    svc = IdentifierService(
+        vision=_FakeVision(),
+        cropped_root=tmp_path / "cropped",
+        crop_backend="opencv",
+        dedup_children=True,
+        dedup_backend="phash",
+        dedup_threshold=0.90,
+        enable_char_gallery=False,
+    )
+    ids = svc.import_photos(conn, [photo], ip_scope="学マス")
+    svc.identify_item(conn, ids[0], ip_scope="学マス", split_groups=True)
+
+    children = models.list_children(conn, ids[0])
+    assert len(children) == 2
+    qtys = sorted(int(c["quantity"]) for c in children)
+    assert qtys == [1, 2]
+
+    # 推进并导出上架包，确认 quantity 正确落盘到 CSV / JSON / MD
+    for c in children:
+        models.transition(conn, c["id"], "pending_review", suggested_price=35.0)
+    models.transition(conn, ids[0], "pending_review", suggested_price=95.0)
+    models.decide_group_sell_mode(
+        conn,
+        ids[0],
+        "split",
+        selected_child_ids=[c["id"] for c in children],
+        child_final_prices={c["id"]: 35.0 for c in children},
+    )
+    pack = export_approved_pack(conn, tmp_path / "export_pack")
+    assert pack["count"] == 2
+    md_text = Path(pack["md_path"]).read_text(encoding="utf-8")
+    assert "×2" in md_text
