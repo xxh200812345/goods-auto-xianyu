@@ -82,6 +82,7 @@ def crop_goods_photo_detailed(
         dbg_root.mkdir(parents=True, exist_ok=True)
         debug_path = dbg_root / f"{src.stem}_debug.jpg"
         save_debug_overlay(img, boxes, debug_path, backend_name=det.name)
+        _save_boxes_json(img.size, boxes, dbg_root / f"{src.stem}_boxes.json", backend_name=det.name)
 
     if len(boxes) <= 1 and not force_crop_single:
         return CropResult(
@@ -416,6 +417,38 @@ def _sort_boxes_reading_order(boxes: list[DetectedBox]) -> list[DetectedBox]:
     return ordered
 
 
+def _save_boxes_json(
+    image_size: tuple[int, int],
+    boxes: list[DetectedBox],
+    output_path: str | Path,
+    *,
+    backend_name: str = "",
+) -> Path:
+    import json
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "width": int(image_size[0]),
+        "height": int(image_size[1]),
+        "backend": backend_name,
+        "boxes": [
+            {
+                "index": idx,
+                "x1": int(b.x1),
+                "y1": int(b.y1),
+                "x2": int(b.x2),
+                "y2": int(b.y2),
+                "score": round(float(b.score), 4),
+                "label": b.label,
+            }
+            for idx, b in enumerate(boxes, start=1)
+        ],
+    }
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
 def save_debug_overlay(
     image: Image.Image,
     boxes: list[DetectedBox],
@@ -423,36 +456,49 @@ def save_debug_overlay(
     *,
     backend_name: str = "",
 ) -> Path:
-    """在原图副本上绘制检测框、序号与置信度，保存为质检预览图。"""
-    canvas = image.copy()
-    draw = ImageDraw.Draw(canvas)
-    w, h = canvas.size
+    """在原图上方扩展独立标题栏，再绘制高对比检测框与编号，确保任何文字绝不遮挡图片内容。"""
+    w, h = image.size
     line_w = max(6, int(round(min(w, h) / 180)))
     font_size = max(44, int(round(min(w, h) / 19)))
+    header_font_size = max(28, int(round(font_size * 0.72)))
+    header_h = max(68, int(round(header_font_size * 1.9)))
 
-    font = None
-    for fname in ("arialbd.ttf", "msyhbd.ttc", "arial.ttf"):
-        try:
-            font = ImageFont.truetype(fname, font_size)
-            break
-        except Exception:
-            continue
-    if font is None:
-        font = ImageFont.load_default()
+    canvas = Image.new("RGB", (w, h + header_h), (15, 23, 42))
+    canvas.paste(image, (0, header_h))
+    draw = ImageDraw.Draw(canvas)
 
-    # 统一高对比专业配色：双层描边框（白外框 + 亮青内框）+ 纯黑底亮黄粗体编号，任何花哨二次元背景都极清晰
+    def _load_font(sz: int) -> Any:
+        for fname in ("arialbd.ttf", "msyhbd.ttc", "arial.ttf"):
+            try:
+                return ImageFont.truetype(fname, sz)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    font = _load_font(font_size)
+    header_font = _load_font(header_font_size)
+
+    # 独立顶部信息栏（完全位于原图之外，绝不遮挡 #01 等顶部编号）
+    header = f"backend={backend_name}  |  items={len(boxes)}"
+    hb = draw.textbbox((0, 0), header, font=header_font)
+    hh = hb[3] - hb[1]
+    draw.text((20, max(6, (header_h - hh) // 2 - hb[1])), header, fill=(226, 232, 240), font=header_font)
+
+    # 统一高对比专业配色：双层描边框（白外框 + 亮青内框）+ 纯黑底亮黄粗体编号
     box_outer = (255, 255, 255)
     box_inner = (0, 229, 255)
     tag_bg = (15, 23, 42)
     tag_fg = (255, 230, 0)
 
     for idx, box in enumerate(boxes, start=1):
+        y1 = box.y1 + header_h
+        y2 = box.y2 + header_h
         draw.rectangle(
-            [box.x1 - 2, box.y1 - 2, box.x2 + 2, box.y2 + 2],
+            [box.x1 - 2, y1 - 2, box.x2 + 2, y2 + 2],
             outline=box_outer,
             width=line_w + 4,
         )
-        draw.rectangle([box.x1, box.y1, box.x2, box.y2], outline=box_inner, width=line_w)
+        draw.rectangle([box.x1, y1, box.x2, y2], outline=box_inner, width=line_w)
 
         tag = f"#{idx:02d}"
         tb = draw.textbbox((0, 0), tag, font=font)
@@ -460,7 +506,7 @@ def save_debug_overlay(
         pad_x, pad_y = 14, 10
         bw, bh = tw + pad_x * 2, th + pad_y * 2
         tx = min(max(4, box.x1), max(4, w - bw - 4))
-        ty = box.y1 - bh - 4 if box.y1 - bh - 4 >= 4 else min(box.y1 + 6, max(4, h - bh - 4))
+        ty = y1 - bh - 4 if y1 - bh - 4 >= header_h + 4 else min(y1 + 6, max(header_h + 4, h + header_h - bh - 4))
         draw.rounded_rectangle(
             [tx, ty, tx + bw, ty + bh],
             radius=10,
@@ -470,19 +516,15 @@ def save_debug_overlay(
         )
         draw.text((tx + pad_x - tb[0], ty + pad_y - tb[1]), tag, fill=tag_fg, font=font)
 
-    header = f"backend={backend_name} | items={len(boxes)}"
-    hb = draw.textbbox((12, 12), header, font=font)
-    draw.rectangle([8, 8, hb[2] + 12, hb[3] + 10], fill=(0, 0, 0))
-    draw.text((14, 10), header, fill=(255, 255, 255), font=font)
-
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     # 质检图长边限制在 1800px，兼顾清晰度和打开速度
-    longest = max(canvas.size)
+    cw, ch = canvas.size
+    longest = max(cw, ch)
     if longest > 1800:
         scale = 1800.0 / longest
         canvas = canvas.resize(
-            (int(round(w * scale)), int(round(h * scale))),
+            (int(round(cw * scale)), int(round(ch * scale))),
             Image.Resampling.LANCZOS,
         )
     canvas.save(out, format="JPEG", quality=88, optimize=True)

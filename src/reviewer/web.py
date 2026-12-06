@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -109,6 +110,135 @@ def _find_debug_overlay_path(group: dict[str, Any], children: list[dict[str, Any
         if cand.is_file():
             return cand
     return None
+
+
+def _find_boxes_json_path(group: dict[str, Any], children: list[dict[str, Any]]) -> Path | None:
+    """查找该合照对应的切图坐标 JSON（*_boxes.json），用于渲染无损 SVG 外部矢量叠层。"""
+    img_paths = group.get("image_paths") or []
+    if not img_paths:
+        return None
+    orig_stem = Path(img_paths[0]).stem
+    boxes_name = f"{orig_stem}_boxes.json"
+
+    search_dirs: list[Path] = []
+    for ch in children:
+        c_imgs = ch.get("image_paths") or []
+        if c_imgs:
+            cp = Path(c_imgs[0]).parent
+            if cp.name == "representatives":
+                search_dirs.append(cp.parent.parent)
+            search_dirs.append(cp)
+            break
+    batch_id = str(group.get("batch_id") or "").strip()
+    if batch_id:
+        search_dirs.append(Path("data") / "cropped" / batch_id / f"item_{group['id']}")
+        search_dirs.append(Path("data") / "cropped" / batch_id)
+    search_dirs.append(Path("data") / "cropped" / "batch_47_dino")
+
+    for d in search_dirs:
+        cand = d / boxes_name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _render_svg_annotated_photo(
+    img_path: str,
+    boxes_json_path: Path,
+    dedup_trace: dict[str, Any],
+    *,
+    main_bg: str = "#0f172a",
+    main_fg: str = "#ffe600",
+) -> str | None:
+    """用外部 HTML 标题栏 + 无损 SVG 矢量叠层渲染切图框标与去重去向，绝不遮挡原图内容。"""
+    try:
+        meta = json.loads(boxes_json_path.read_text(encoding="utf-8"))
+        w = int(meta["width"])
+        h = int(meta["height"])
+        boxes = meta.get("boxes") or []
+        backend = str(meta.get("backend") or "detector")
+    except Exception:
+        return None
+
+    img_bytes = _load_image_bytes(img_path)
+    if not img_bytes or w <= 0 or h <= 0:
+        return None
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+
+    # 构建 dropped_tag -> target_rep_tag 映射（用于在原图上直接标出 "#01→#03"）
+    merged_to: dict[str, str] = {}
+    entered_set = set(dedup_trace.get("entered_tags") or [])
+    for t_info in (dedup_trace.get("by_rep_name") or {}).values():
+        rep_tag = str(t_info.get("rep_tag") or "")
+        for dt in t_info.get("dropped_tags") or []:
+            merged_to[str(dt)] = rep_tag
+
+    stroke_w = max(5, int(round(min(w, h) / 200)))
+    font_sz = max(36, int(round(min(w, h) / 22)))
+    svg_elems: list[str] = []
+
+    for b in boxes:
+        idx = int(b["index"])
+        tag = f"#{idx:02d}"
+        x1, y1, x2, y2 = int(b["x1"]), int(b["y1"]), int(b["x2"]), int(b["y2"])
+        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+        target_rep = merged_to.get(tag)
+        is_merged = target_rep is not None and tag not in entered_set
+
+        if is_merged:
+            # 被去重归并掉的框：柔和虚线 + 标注 "#01→#03"，一眼看清被并去了哪里
+            label = f"{tag}→{target_rep}"
+            svg_elems.append(
+                f'<rect x="{x1}" y="{y1}" width="{bw}" height="{bh}" fill="none" '
+                f'stroke="#ffffff" stroke-width="{stroke_w + 3}" stroke-dasharray="{stroke_w * 3},{stroke_w * 2}" opacity="0.85"/>'
+            )
+            svg_elems.append(
+                f'<rect x="{x1}" y="{y1}" width="{bw}" height="{bh}" fill="none" '
+                f'stroke="#94a3b8" stroke-width="{stroke_w}" stroke-dasharray="{stroke_w * 3},{stroke_w * 2}"/>'
+            )
+            pill_bg, pill_fg, pill_bd = "#334155", "#f8fafc", "#cbd5e1"
+        else:
+            # 进入检测的代表框：双层实线亮青框 + 用户配色的深底亮字大编号
+            label = tag
+            svg_elems.append(
+                f'<rect x="{x1}" y="{y1}" width="{bw}" height="{bh}" fill="none" '
+                f'stroke="#ffffff" stroke-width="{stroke_w + 4}"/>'
+            )
+            svg_elems.append(
+                f'<rect x="{x1}" y="{y1}" width="{bw}" height="{bh}" fill="none" '
+                f'stroke="#00e5ff" stroke-width="{stroke_w}"/>'
+            )
+            pill_bg, pill_fg, pill_bd = main_bg, main_fg, main_fg
+
+        pill_w = int(len(label) * font_sz * 0.64 + font_sz * 0.7)
+        pill_h = int(font_sz * 1.42)
+        px = min(max(4, x1), max(4, w - pill_w - 4))
+        py = y1 - pill_h - 4 if y1 - pill_h - 4 >= 4 else min(y1 + 6, max(4, h - pill_h - 4))
+        svg_elems.append(
+            f'<rect x="{px}" y="{py}" width="{pill_w}" height="{pill_h}" rx="10" '
+            f'fill="{pill_bg}" stroke="{pill_bd}" stroke-width="{max(2, stroke_w // 2)}"/>'
+        )
+        svg_elems.append(
+            f'<text x="{px + pill_w // 2}" y="{py + int(pill_h * 0.74)}" '
+            f'text-anchor="middle" font-family="Arial, Microsoft YaHei, sans-serif" '
+            f'font-size="{font_sz}" font-weight="700" fill="{pill_fg}">{label}</text>'
+        )
+
+    entered_cnt = len(entered_set) if entered_set else len(boxes)
+    return (
+        f'<div style="border-radius:10px;overflow:hidden;border:1px solid #cbd5e1;background:#0f172a;">'
+        f'  <div style="padding:7px 12px;color:#e2e8f0;font-size:13px;font-weight:600;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">'
+        f'    <span>切图引擎: {backend} · 共 {len(boxes)} 框</span>'
+        f'    <span style="color:#94a3b8;">实线=进入检测({entered_cnt}) · 虚线=去重归并</span>'
+        f'  </div>'
+        f'  <div style="position:relative;width:100%;line-height:0;">'
+        f'    <img src="data:image/jpeg;base64,{b64}" style="width:100%;height:auto;display:block;"/>'
+        f'    <svg viewBox="0 0 {w} {h}" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">'
+        f'      {"".join(svg_elems)}'
+        f'    </svg>'
+        f'  </div>'
+        f'</div>'
+    )
 
 
 _CROP_NUM_RE = re.compile(r"_crop_(\d+)", re.IGNORECASE)
@@ -351,15 +481,31 @@ def _render_group_card(
         with c_img:
             img_paths = group.get("image_paths") or []
             debug_path = _find_debug_overlay_path(group, children)
+            boxes_path = _find_boxes_json_path(group, children)
             dedup_trace = _load_group_dedup_trace(group, children)
             show_boxes = False
-            if debug_path is not None:
+            if boxes_path is not None or debug_path is not None:
                 show_boxes = st.checkbox("显示切图框标（排查漏切）", value=True, key=f"dbg_{gid}")
-            display_path = str(debug_path) if (show_boxes and debug_path is not None) else (img_paths[0] if img_paths else "")
-            if display_path:
-                data = _load_image_bytes(display_path)
-                if data:
-                    st.image(data, use_container_width=True)
+
+            rendered_svg = False
+            if show_boxes and boxes_path is not None and img_paths:
+                svg_html = _render_svg_annotated_photo(
+                    img_paths[0],
+                    boxes_path,
+                    dedup_trace,
+                    main_bg=main_bg,
+                    main_fg=main_fg,
+                )
+                if svg_html:
+                    st.markdown(svg_html, unsafe_allow_html=True)
+                    rendered_svg = True
+
+            if not rendered_svg:
+                display_path = str(debug_path) if (show_boxes and debug_path is not None) else (img_paths[0] if img_paths else "")
+                if display_path:
+                    data = _load_image_bytes(display_path)
+                    if data:
+                        st.image(data, use_container_width=True)
             st.caption(f"状态: `{group['status']}` | 当前决策: `{group.get('sell_mode')}`")
             if dedup_trace:
                 entered_badges = "".join(_badge_html(t, main_bg, main_fg, font_px) for t in dedup_trace["entered_tags"])
