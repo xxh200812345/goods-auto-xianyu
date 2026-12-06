@@ -58,3 +58,20 @@
    - `python -m src.cli review-ui` 启动 Group 审核界面（并排对比 Set 整套建议价 vs 拆单合计价，一键拍板整套出或勾选子项拆单出）。
    - `python -m src.cli export` 一键导出 `approved_items.csv`、`approved_items.json`、`copy_paste_guide.md` 与整理好的商品图片包。
    - 单元测试已扩充至 **19/19 全部通过**（`tests/test_set_group.py`）。
+
+## 6. 切图升级、单图内去重与 `学マス` 真实基准评测（2026-12-06 下午，已推送 `9bf3408`）
+详细调研、调优参数与实验数据已固化至 [`docs/crop_dedup_benchmark.md`](crop_dedup_benchmark.md)，核心结论如下：
+1. **本地 GPU 环境升级**：`.venv` 已安装 `torch 2.6.0+cu124` + `torchvision` + `transformers 5.26.0` + `accelerate`（并在 `pyproject.toml` 声明为可选依赖组 `[crop-dino]`，无显卡用户可不装）。
+2. **可插拔高精度切图（`src/identifier/detectors.py` & `cropper.py`）**：
+   - 主力后端 `grounding_dino`（`IDEA-Research/grounding-dino-base`，短提示词 `"button . card . sticker . figure . box . frame ."`，`box_threshold=0.29`）+ 自适应 2×2 重叠切片 + 截断残影剔除 + 智能容器框消除 + EXIF 矫正 + `index.html` 质检画廊。
+   - 同时内置 `ollama` / `openai`（兼容云端 Vision API）/ `opencv` 后端及 `register_detector()` 扩展口，便于后期给他人换模型。
+   - 47 张真实合照实测 **54 秒切出 783 件单品**（完全无视床单花纹与手绘红框/贴字），质检产物在 `data/cropped/batch_47_dino/`（gitignored）。
+3. **单张照片内去重（`src/identifier/dedup.py`）**：
+   - 可插拔 `dinov2`（`facebook/dinov2-base`）/ `phash` 后端 + Average Linkage 层次聚类（默认 `scope=per_photo`、`threshold=0.79`）+ 清晰度代表图优选 + 交互式质检画廊。
+   - 781 张切图去重为 **477 款唯一单品**（135 个复数簇，压缩 38.9%），产物在 `data/dedup/batch_47_dino/`（gitignored）。
+4. **`学マス` 45 件真实网站基准集与 `refiner.py` 提准（`src/identifier/benchmark.py`）**：
+   - 采集 45 件真实单品（Mercari JP 实拍 35 + 骏河屋 10，覆盖 7 大品类），落地 `data/benchmark/gakumas_50/`（gitignored）。
+   - 修复 `refiner.py` 角色名长度偏置与 LLM 误覆写问题（改为排名加权证据投票 + 高置信证据锁）：
+     - **A 组（`--ip 学マス`）**：角色 `68.9% → 82.2%`，品类 `66.7% → 95.6%`，**三项全对 `48.9% → 77.8%` (+28.9%)**；
+     - **B 组（盲测）**：IP `80.0% → 86.7%`，角色 `60.0% → 71.1%`，品类 `82.2% → 93.3%`，**三项全对 `48.9% → 66.7%` (+17.8%)**。
+5. **CLI 与测试状态**：新增 `crop` / `dedup` / `benchmark collect|eval` 独立子命令；`pytest` **21/21 全部通过**（~0.9s）；所有本地图片/数据集目录均已纳入 `.gitignore`。
