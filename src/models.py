@@ -188,3 +188,60 @@ def _check_fields(fields: dict[str, Any]) -> None:
     bad = set(fields) - UPDATABLE_FIELDS
     if bad:
         raise ValueError(f"不允许的字段: {sorted(bad)}")
+
+
+def add_price_records(conn: sqlite3.Connection,
+                      records: Iterable[dict[str, Any]]) -> int:
+    """批量写入跨平台历史价格记录，返回写入条数。"""
+    rows = [
+        (
+            r["keyword"],
+            r["platform"],
+            r.get("listing_title"),
+            r.get("price_raw"),
+            r.get("currency"),
+            r.get("price_cny"),
+            1 if r.get("is_sold") else 0,
+            r.get("source_url"),
+        )
+        for r in records
+    ]
+    if not rows:
+        return 0
+    conn.executemany(
+        """
+        INSERT INTO price_history
+            (keyword, platform, listing_title, price_raw, currency, price_cny, is_sold, source_url)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+    conn.commit()
+    return len(rows)
+
+
+def list_price_history(conn: sqlite3.Connection,
+                       keyword: str | None = None,
+                       platform: str | None = None,
+                       limit: int = 100) -> list[dict[str, Any]]:
+    """查询历史价格记录，按采集时间倒序返回。"""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if keyword is not None:
+        clauses.append("keyword = ?")
+        params.append(keyword)
+    if platform is not None:
+        clauses.append("platform = ?")
+        params.append(platform)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    rows = conn.execute(
+        f"SELECT * FROM price_history {where} ORDER BY scraped_at DESC, id DESC LIMIT ?",
+        params,
+    ).fetchall()
+    result = []
+    for r in rows:
+        d = dict(r)
+        d["is_sold"] = bool(d["is_sold"])
+        result.append(d)
+    return result

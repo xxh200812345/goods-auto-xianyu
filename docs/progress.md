@@ -1,0 +1,51 @@
+# 开发进度与会话交接记录（2026-12-06）
+
+## 1. 本地环境与仓库状态
+- **项目路径**：`D:\Dev\GitHub\goods-auto-xianyu`（分支 `main`，本轮开发代码暂未 `git commit/push`）
+- **Python 虚拟环境**：`.venv`（Python 3.12.1，`pip install -e ".[dev]"` + `cryptography` / `lxml`）
+- **单元测试**：`.venv\Scripts\python -m pytest -v` → **14/14 全部通过**
+- **本地模型（RTX 4090 / Ollama）**：`qwen2.5vl:7b`（视觉/OCR）、`qwen3:30b`（文本推理精炼）、`bge-m3`
+- **配置文件**：已从 `.env.example` 生成本地 `.env`（gitignored）
+
+## 2. 本轮已完成模块
+1. **跨平台查价模块（`src/pricing/`）**
+   - `src/models.py` 补齐 `price_history` 批量写入 `add_price_records()` 与查询 `list_price_history()`。
+   - `fx.py`：JPY → CNY 实时汇率获取（带内存缓存与多源回退）。
+   - `mercari.py`：煤炉（Mercari JP）`v2/entities:search` + ES256 DPoP 适配器，区分 `STATUS_SOLD_OUT`（已售）与 `STATUS_ON_SALE`（在售）。
+   - `surugaya.py`：骏河屋适配器（支持关键词与 JAN 码，跳过定価与通常价，优先取含税售价）。
+   - `estimator.py`：过滤低价引流与 IQR 离群值，优先按已售出中位数给出建议挂价与 P25~P75 参考区间。
+   - `service.py` / `cli.py`：支持单关键词查价与批量推进 `identified → pending_review`。
+2. **识别整理模块（`src/identifier/`）**
+   - `preprocess.py`：EXIF 方向矫正 + 长边缩放（默认 `1024px`）+ JPEG 压缩（实测 47 张原图 `214.2 MB → 6.2 MB`，压缩 34.7 倍）。
+   - `cropper.py`：OpenCV 多谷合照自动切分（兼容 Windows 中文路径，去除嵌套小框）。
+   - `barcode.py`：本地 `pyzbar` JAN/EAN-13 扫描（含灰度/CLAHE/Otsu 反光重试）。
+   - `vision.py`：本地 Ollama `qwen2.5vl:7b` 视觉/OCR 识别（零云端 Token，带 `num_predict=384` 防死循环）。
+   - `lens.py` / `llm.py` / `service.py`：Google Lens（SerpApi）适配器、OpenAI 兼容清洗器（无 Key 自动走离线模板）及统一编排。
+3. **统一入口与设备辅助**
+   - `src/cli.py`：串联 `import` / `identify` / `price` / `review` / `publish` / `status` / `device`。
+   - `src/publisher/device.py`：支持自动探测真机或本机 MuMu 12（端口 `16384`），支持推图刷新相册与 `dump-ui` 导出控件树。
+   - 备注：闲鱼发布入口需要实名认证，真机/模拟器发布控件定位暂缓，优先打磨前段识别、查价与人工审核体验。
+
+## 3. 47 张真实测试图评测与待朋友确认
+- **测试数据集**：`C:\Users\xxh20\Downloads\动漫周边收藏合集`（47 张，以彩虹社 にじさんじ + 偶像大师 SC / 学マス 为主，其中 36 张为 10~30 件多件合照）
+- **评测产物（均在 `data/exports/`）**：
+  - `recognition_report.json` / `recognition_report.csv` / `recognition_report.md` / `recognition_report.html`
+  - **已打包发给朋友确认**：`data/exports/谷子识别核对包_47张.zip`（6.93 MB，内含 `使用说明.txt`、`recognition_report.html`、`previews/` 1024px 预览图、`核对表格_Excel版.csv`）
+- **已暴露的 3 个核心优化方向**：
+  1. **大合照先切图再识别**：36 张多件合照整图查价易落入泛词，需接入切图拆单品后再逐件识别与查价。
+  2. **专有名词/角色词典纠偏**：如 `星導ショウ` 误译「星野翔」、`渡会雲雀` 音译偏差、`KOTONE FUJITA` 未关联 `学園アイドルマスター`、彩虹社 IP 补全。
+  3. **无文字纯画面谷子兜底**：针对 `#06`、`#28`、`#44` 等无文字图，补充免费/低成本以图搜图（Google Lens 等）链路。
+
+## 4. 朋友实测反馈与核心架构升级方向（2026-12-06 新增）
+朋友看完核对包后给出了非常关键的谷圈业务反馈：
+- **标准上新结构（四元组 + set）**：`IP名（にじさんじ / 彩虹社）` + `角色名（如 健屋花那）` + `柄名/系列名（如 淘宝新年 / にじフェス2025 / エデン組2.5周年）` + `品类名（如 吧唧 / 立牌 / 拍立得）`（以及是否按 set 查找/出物）。
+- **核心痛点**：通用视觉模型连角色都认不准。
+- **两条关键提准思路**：
+  1. **批次限定 IP 范围（IP Scoping）**：导入/识别时允许先指定本批图所属 IP 范围（如 `--ip にじさんじ`），配合该 IP 的**全角色名录（日/英/中译名）+ 常见品类词典**做强约束与纠偏，避免大海捞针和泛词查价。
+  2. **先以图搜「柄名」，再锁定角色（Series-First 检索）**：谷子同一套柄都有统一的官方宣传图/商品页（边框、服饰、Logo 一致）。优先通过以图搜图锁定「柄名/官方企划」，不仅能直接拿到准确柄名和官图，还能把候选角色从 200+ 人骤降到该企划对应的少数角色（且整张合照往往同属一个柄，搜一次柄就能惠及整桌单品）。
+
+## 5. 下次新会话建议起手步骤
+1. 在 `docs/schema.md` 和 `src/models.py` 增加 `series_name`（柄名/系列名）字段，并支持 `import / identify` 指定 `--ip` 范围先验。
+2. 建立轻量化 IP 词典（首批覆盖 `にじさんじ` 与 `アイドルマスター` 角色日/英/中映射 + 品类词典），接入本地 `qwen3:30b` 约束纠偏。
+3. 落地「先搜柄再定角色」的低成本/免费以图搜图链路（压缩单品图/局部特征图 → 搜官图/柄名 → 缩小角色候选集 → 精准煤炉/骏河屋查价）。
+4. 补齐 Streamlit 可视化审核界面 + `approved` 一键导出上架包，并将代码 `git commit / push` 到 GitHub。

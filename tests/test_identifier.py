@@ -1,0 +1,175 @@
+"""识别模块（切图/文案清洗/流水线串联）与 CLI 端到端离线测试。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+
+from src import cli, models
+from src.identifier.cropper import crop_goods_photo
+from src.identifier.llm import LLMCleaner, build_offline_copy
+from src.identifier.service import IdentifierService
+from src.pricing.service import PriceService
+from src.pricing.types import PriceListing
+from src.publisher.xianyu import Publisher
+from src.reviewer.cli import review_item
+
+
+def _make_group_photo(path: Path) -> Path:
+    """生成一张白底上带 3 个明显深色圆/方谷子的合成合照，验证切图轮廓检测。"""
+    img = np.full((600, 900, 3), 245, dtype=np.uint8)
+    cv2.circle(img, (180, 300), 85, (40, 80, 180), -1)
+    cv2.rectangle(img, (370, 180), (530, 420), (60, 150, 90), -1)
+    cv2.circle(img, (720, 300), 80, (170, 60, 120), -1)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    buf.tofile(str(path))
+    return path
+
+
+def test_crop_goods_photo_splits_multiple_items(tmp_path: Path):
+    src = _make_group_photo(tmp_path / "合照测试.jpg")
+    cropped = crop_goods_photo(src, tmp_path / "out")
+    assert len(cropped) == 3
+    for p in cropped:
+        assert p.exists() and p.stat().st_size > 0
+
+
+def test_llm_cleaner_offline_fallback_and_mock_response():
+    offline = build_offline_copy(jan_code="4549660123456", hint="ちいかわ ハチワレ 缶バッジ")
+    assert offline["category"] == "吧唧"
+    assert len(offline["title"]) <= 30
+    assert "4549660123456" in offline["description"]
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            content = json.dumps(
+                {
+                    "ip_name": "ちいかわ",
+                    "character_name": "ハチワレ",
+                    "category": "吧唧",
+                    "condition": "全新未拆",
+                    "title": "ちいかわ 小八 吧唧 现货",
+                    "description": "全新未拆，默认微瑕。",
+                },
+                ensure_ascii=False,
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=f"```json\n{content}\n```"))]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=FakeCompletions()))
+    cleaner = LLMCleaner(client=fake_client)
+    res = cleaner.generate(hint="ちいかわ 缶バッジ")
+    assert res["ip_name"] == "ちいかわ"
+    assert res["character_name"] == "ハチワレ"
+    assert res["title"] == "ちいかわ 小八 吧唧 现货"
+
+
+def test_full_end_to_end_pipeline_offline(tmp_path: Path):
+    photo = _make_group_photo(tmp_path / "group.jpg")
+    conn = models.connect(":memory:")
+
+    # 1. 导入并自动切图 -> raw
+    id_svc = IdentifierService(
+        llm=LLMCleaner(api_key=""),  # 强制走离线模板
+        cropped_root=tmp_path / "cropped",
+    )
+    ids = id_svc.import_photos(conn, [photo], batch_id="b_e2e", auto_crop=True)
+    assert len(ids) == 3
+    assert all(models.get_item(conn, i)["status"] == "raw" for i in ids)
+
+    # 2. 识别整理 -> identified
+    id_svc.identify_item(conn, ids[0], hint="ちいかわ 缶バッジ")
+    assert models.get_item(conn, ids[0])["status"] == "identified"
+
+    # 3. 查价估值 -> pending_review
+    class FakeAdapter:
+        platform = "mercari"
+
+        def search(self, keyword: str, limit: int = 15) -> list[PriceListing]:
+            return [
+                PriceListing(keyword, "mercari", "a", 1000.0, "JPY", True, "u1"),
+                PriceListing(keyword, "mercari", "b", 1200.0, "JPY", True, "u2"),
+                PriceListing(keyword, "mercari", "c", 1400.0, "JPY", True, "u3"),
+            ]
+
+    price_svc = PriceService(adapters={"mercari": FakeAdapter()}, fx_provider=lambda: 0.05)
+    price_svc.price_all_identified(conn)
+    item = models.get_item(conn, ids[0])
+    assert item["status"] == "pending_review"
+    assert item["suggested_price"] == 60.0
+
+    # 4. 人工确认 -> approved
+    status = review_item(conn, item, ask=lambda _: "y", show=lambda _: None)
+    assert status == "approved"
+    assert models.get_item(conn, ids[0])["final_price"] == 60.0
+
+    # 5. dry_run 发布演练（只处理 approved，不碰其他 raw 商品）
+    logs: list[str] = []
+    pub = Publisher(conn, mode="dry_run", sleep=lambda _: None, log=logs.append)
+    res = pub.run()
+    assert res == {"ok": 1, "failed": 0}
+    assert any("填写价格: 60.0" in line for line in logs)
+
+
+def test_cli_import_identify_status(tmp_path: Path):
+    db_path = tmp_path / "test.db"
+    photo = _make_group_photo(tmp_path / "single.jpg")
+    assert cli.main(["--db", str(db_path), "import", str(photo)]) == 0
+    assert cli.main(["--db", str(db_path), "identify", "--no-vision", "--hint", "排球少年 日向翔阳 吧唧"]) == 0
+    assert cli.main(["--db", str(db_path), "status"]) == 0
+
+
+def test_preprocess_and_ollama_vision_mock(tmp_path: Path):
+    import httpx
+    from src.identifier.preprocess import compress_image_to_bytes
+    from src.identifier.vision import OllamaVisionIdentifier
+
+    # 创建一张 2400x1600 的大图，验证压缩后长边 <= 1024
+    big = np.full((1600, 2400, 3), 200, dtype=np.uint8)
+    big_path = tmp_path / "big.jpg"
+    ok, buf = cv2.imencode(".jpg", big)
+    assert ok
+    buf.tofile(str(big_path))
+
+    raw_bytes, orig_size, new_size = compress_image_to_bytes(big_path, max_side=1024, quality=80)
+    assert orig_size == (2400, 1600)
+    assert max(new_size) == 1024
+    assert len(raw_bytes) > 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "qwen2.5vl:7b"
+        assert len(body["images"]) == 1
+        return httpx.Response(
+            200,
+            json={
+                "response": json.dumps(
+                    {
+                        "is_group_photo": False,
+                        "item_count": 1,
+                        "ip_name_cn": "排球少年",
+                        "ip_name_jp": "ハイキュー!!",
+                        "character_name": "日向翔阳",
+                        "category": "吧唧",
+                        "condition": "带原袋全新未拆",
+                        "ocr_text": "HAIKYU!!",
+                        "search_keyword_jp": "ハイキュー 缶バッジ 日向翔陽",
+                        "title_cn": "排球少年 日向翔阳 吧唧 全新",
+                        "confidence": "high",
+                        "notes": "单品图",
+                    },
+                    ensure_ascii=False,
+                )
+            },
+        )
+
+    vision = OllamaVisionIdentifier(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    res = vision.analyze_image(big_path)
+    assert res["ip_name_jp"] == "ハイキュー!!"
+    assert res["search_keyword_jp"] == "ハイキュー 缶バッジ 日向翔陽"
+    assert res["confidence"] == "high"

@@ -28,7 +28,13 @@ class Publisher:
 
     def _connect(self):
         import uiautomator2 as u2  # 延迟导入
-        self.device = u2.connect(self.serial)
+        from src.publisher.device import discover_or_connect
+
+        serial = discover_or_connect(self.serial, try_mumu=True)
+        if not serial:
+            raise RuntimeError("未检测到已连接的真机或 MuMu 12 模拟器，请先开启 USB/ADB 调试")
+        self.serial = serial
+        self.device = u2.connect(serial)
 
     def run(self) -> dict[str, int]:
         # 安全红线：只读取 approved
