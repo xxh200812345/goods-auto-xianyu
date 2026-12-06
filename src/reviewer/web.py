@@ -1,0 +1,212 @@
+"""Streamlit 可视化 Group / Set 审核界面：支持整套出 vs 拆单出对比拍板与一键导出上架包。
+
+启动方式：
+    streamlit run src/reviewer/web.py
+或通过统一 CLI：
+    python -m src.cli review-ui
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import streamlit as st
+
+from src import models
+from src.reviewer.exporter import export_approved_pack
+
+
+def _load_image_bytes(path_str: str) -> bytes | None:
+    p = Path(path_str)
+    if p.is_file():
+        return p.read_bytes()
+    return None
+
+
+def _render_single_card(conn, item: dict[str, Any]) -> None:
+    iid = item["id"]
+    with st.container(border=True):
+        c_img, c_info = st.columns([1, 2.2])
+        with c_img:
+            img_paths = item.get("image_paths") or []
+            if img_paths:
+                data = _load_image_bytes(img_paths[0])
+                if data:
+                    st.image(data, use_container_width=True)
+            st.caption(f"#{iid} | 状态: `{item['status']}` | JAN: `{item.get('jan_code') or '-'}`")
+
+        with c_info:
+            r1, r2, r3, r4 = st.columns(4)
+            ip_val = r1.text_input("IP", value=item.get("ip_name") or "", key=f"ip_{iid}")
+            series_val = r2.text_input("柄名/系列", value=item.get("series_name") or "", key=f"series_{iid}")
+            char_val = r3.text_input("角色", value=item.get("character_name") or "", key=f"char_{iid}")
+            cat_val = r4.text_input("品类", value=item.get("category") or "", key=f"cat_{iid}")
+
+            title_val = st.text_input("闲鱼标题（≤30字）", value=item.get("title") or "", max_chars=30, key=f"title_{iid}")
+            desc_val = st.text_area("闲鱼描述", value=item.get("description") or "", height=88, key=f"desc_{iid}")
+
+            ref_txt = (
+                f"参考区间 ¥{item['ref_price_min']} ~ ¥{item['ref_price_max']} | 建议价 ¥{item['suggested_price']}"
+                if item.get("ref_price_min") is not None
+                else "暂无参考价"
+            )
+            st.info(ref_txt)
+
+            default_price = float(item.get("final_price") or item.get("suggested_price") or 0.0)
+            p_col, b1, b2 = st.columns([1.2, 1, 1])
+            final_price = p_col.number_input("最终上架价 (RMB)", min_value=0.0, step=1.0, value=default_price, key=f"price_{iid}")
+
+            if b1.button("批准上架", key=f"approve_{iid}", type="primary", use_container_width=True):
+                fields = {
+                    "ip_name": ip_val,
+                    "series_name": series_val,
+                    "character_name": char_val,
+                    "category": cat_val,
+                    "title": title_val[:30],
+                    "description": desc_val,
+                    "final_price": final_price,
+                    "sell_mode": "single",
+                }
+                if item["status"] == "pending_review":
+                    models.transition(conn, iid, "approved", **fields)
+                else:
+                    models.update_item(conn, iid, **fields)
+                st.success(f"#{iid} 已批准上架（¥{final_price}）")
+                st.rerun()
+
+            if b2.button("跳过", key=f"skip_{iid}", use_container_width=True):
+                if item["status"] == "pending_review":
+                    models.transition(conn, iid, "skipped")
+                else:
+                    models.update_item(conn, iid, sell_mode="undecided")
+                st.warning(f"#{iid} 已跳过")
+                st.rerun()
+
+
+def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any]]) -> None:
+    gid = group["id"]
+    child_sum = round(sum(float(c.get("suggested_price") or 0.0) for c in children), 1)
+    set_price = float(group.get("final_price") or group.get("suggested_price") or child_sum or 0.0)
+
+    with st.container(border=True):
+        st.subheader(
+            f"Group #{gid} [{group.get('item_type')}] — {group.get('title') or '(未命名合照)'} "
+            f"（共 {len(children)} 个子单品）"
+        )
+        c_img, c_meta = st.columns([1, 2.2])
+        with c_img:
+            img_paths = group.get("image_paths") or []
+            if img_paths:
+                data = _load_image_bytes(img_paths[0])
+                if data:
+                    st.image(data, use_container_width=True)
+            st.caption(f"状态: `{group['status']}` | 当前决策: `{group.get('sell_mode')}`")
+
+        with c_meta:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Set 整套建议价", f"¥{group.get('suggested_price') or '-'}")
+            m2.metric(f"拆单合计建议价 ({len(children)}件)", f"¥{child_sum}" if child_sum > 0 else "-")
+            diff = round(child_sum - float(group.get("suggested_price") or 0.0), 1) if (child_sum and group.get("suggested_price")) else 0.0
+            m3.metric("拆单 - 整套差价", f"{diff:+.1f} 元" if diff else "-")
+
+            r1, r2, r3 = st.columns(3)
+            g_ip = r1.text_input("组 IP", value=group.get("ip_name") or "", key=f"g_ip_{gid}")
+            g_series = r2.text_input("组柄名/系列", value=group.get("series_name") or "", key=f"g_series_{gid}")
+            g_title = r3.text_input("整套闲鱼标题", value=group.get("title") or "", max_chars=30, key=f"g_title_{gid}")
+
+            g_price = st.number_input("整套最终价 (RMB)", min_value=0.0, step=1.0, value=set_price, key=f"g_price_{gid}")
+
+        # 展开子单品供用户逐个勾选与微调
+        selected_ids: list[int] = []
+        child_prices: dict[int, float] = {}
+        child_edits: dict[int, dict[str, Any]] = {}
+
+        with st.expander(f"查看 / 勾选子单品明细（{len(children)} 件）", expanded=True):
+            for ch in children:
+                cid = ch["id"]
+                cc1, cc2, cc3, cc4, cc5 = st.columns([0.5, 0.8, 1.5, 1.8, 1.1])
+                checked = cc1.checkbox(f"#{cid}", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
+                c_imgs = ch.get("image_paths") or []
+                if c_imgs:
+                    c_bytes = _load_image_bytes(c_imgs[0])
+                    if c_bytes:
+                        cc2.image(c_bytes, use_container_width=True)
+                c_char = cc3.text_input("角色", value=ch.get("character_name") or "", key=f"c_char_{cid}")
+                c_title = cc4.text_input("单品标题", value=ch.get("title") or "", max_chars=30, key=f"c_title_{cid}")
+                c_default_p = float(ch.get("final_price") or ch.get("suggested_price") or 0.0)
+                c_price = cc5.number_input("单价", min_value=0.0, step=1.0, value=c_default_p, key=f"c_price_{cid}")
+                if checked:
+                    selected_ids.append(cid)
+                    child_prices[cid] = c_price
+                child_edits[cid] = {"character_name": c_char, "title": c_title[:30], "series_name": g_series}
+
+        b_set, b_split = st.columns(2)
+        if b_set.button("按整套出 (Set 批准，子项跳过)", key=f"btn_set_{gid}", type="primary", use_container_width=True):
+            models.update_item(conn, gid, ip_name=g_ip, series_name=g_series, title=g_title[:30])
+            models.decide_group_sell_mode(conn, gid, "as_set", group_final_price=g_price)
+            st.success(f"Group #{gid} 已设为整套出（¥{g_price}）")
+            st.rerun()
+
+        if b_split.button(
+            f"按拆单出 (批准勾选的 {len(selected_ids)} 件子单品)",
+            key=f"btn_split_{gid}",
+            use_container_width=True,
+        ):
+            models.update_item(conn, gid, ip_name=g_ip, series_name=g_series, title=g_title[:30])
+            for cid, fields in child_edits.items():
+                models.update_item(conn, cid, **fields)
+            models.decide_group_sell_mode(
+                conn,
+                gid,
+                "split",
+                selected_child_ids=selected_ids,
+                child_final_prices=child_prices,
+            )
+            st.success(f"Group #{gid} 已设为拆单出（批准 {len(selected_ids)} 件）")
+            st.rerun()
+
+
+def main() -> None:
+    st.set_page_config(page_title="谷子 Group 审核与上架台", layout="wide")
+    st.title("谷子识别查价 · Group 审核与上架台")
+
+    default_db = os.getenv("GOODS_DB_PATH") or str(models.DEFAULT_DB_PATH)
+    with st.sidebar:
+        db_path = st.text_input("SQLite 数据库路径", value=default_db)
+        status_filter = st.selectbox("筛选顶层状态", ["pending_review", "all", "approved", "identified", "skipped"])
+
+    conn = models.connect(db_path)
+    try:
+        all_items = models.list_items(conn)
+        pending_cnt = sum(1 for x in all_items if x["status"] == "pending_review")
+        approved_cnt = sum(1 for x in all_items if x["status"] == "approved")
+        skipped_cnt = sum(1 for x in all_items if x["status"] == "skipped")
+
+        with st.sidebar:
+            st.divider()
+            st.metric("待审核 (pending_review)", pending_cnt)
+            st.metric("已批准 (approved)", approved_cnt)
+            st.metric("已跳过 (skipped)", skipped_cnt)
+            st.divider()
+            if st.button("一键导出已批准上架包", type="primary", use_container_width=True, disabled=(approved_cnt == 0)):
+                res = export_approved_pack(conn)
+                st.success(f"已导出 {res['count']} 件商品至：\n`{res['output_dir']}`")
+
+        top_items = models.list_top_level_items(conn, None if status_filter == "all" else status_filter)
+        if not top_items:
+            st.info(f"当前筛选（{status_filter}）下暂无顶层商品。")
+            return
+
+        for item in top_items:
+            children = models.list_children(conn, item["id"])
+            if children:
+                _render_group_card(conn, item, children)
+            else:
+                _render_single_card(conn, item)
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -12,8 +12,12 @@
 | `jan_code` | TEXT | 识别到的商品条形码（可为空） |
 | `raw_candidates` | TEXT (JSON) | 识图返回的 Top N 原始标题与链接（供回溯） |
 | `ip_name` | TEXT | 作品 / IP 名称 |
+| `series_name` | TEXT | 柄名 / 系列名（如 `にじフェス2025`、`エデン組2.5周年`） |
 | `character_name` | TEXT | 角色名称 |
 | `category` | TEXT | 品类（吧唧/立牌/色纸/挂件等） |
+| `parent_id` | INTEGER | 父级 Group 的 `items.id`（顶层单品或 Set 组为空，切出的子单品指向父组） |
+| `item_type` | TEXT | 类型：`single`（单品）/ `set_group`（同柄Set组）/ `mixed_group`（混装合照组）/ `set_child`（子单品） |
+| `sell_mode` | TEXT | 审核决策：`undecided` / `single` / `as_set`（整套出）/ `split`（拆单出） |
 | `condition` | TEXT | 成色（全新未拆/仅拆检/有微瑕等） |
 | `title` | TEXT | 生成的闲鱼商品标题（建议 ≤ 30 字） |
 | `description` | TEXT | 生成的闲鱼详情描述文案 |

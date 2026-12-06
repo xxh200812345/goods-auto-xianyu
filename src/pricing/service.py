@@ -20,11 +20,18 @@ def default_adapters() -> dict[str, PricingAdapter]:
 
 
 def build_keyword_from_item(item: dict) -> str:
-    """从 items 表记录拼出查价关键词：优先 JAN 码，其次本地识图日文关键词，再其次 IP/角色/品类，最后标题。"""
+    """从 items 表记录拼出查价关键词：优先 JAN 码，其次精炼/本地识图日文关键词，再其次 IP/角色/柄名/品类，最后标题。"""
     jan = (item.get("jan_code") or "").strip()
     if jan:
         return jan
-    for cand in item.get("raw_candidates") or []:
+    raw_cands = item.get("raw_candidates") or []
+    for preferred_prefix in ("refiner", "ollama:"):
+        for cand in raw_cands:
+            if isinstance(cand, dict) and str(cand.get("source") or "").startswith(preferred_prefix):
+                kw_jp = str(cand.get("search_keyword_jp") or "").strip()
+                if kw_jp:
+                    return kw_jp
+    for cand in raw_cands:
         if isinstance(cand, dict):
             kw_jp = str(cand.get("search_keyword_jp") or "").strip()
             if kw_jp:
@@ -32,6 +39,7 @@ def build_keyword_from_item(item: dict) -> str:
     parts = [
         (item.get("ip_name") or "").strip(),
         (item.get("character_name") or "").strip(),
+        (item.get("series_name") or "").strip(),
         (item.get("category") or "").strip(),
     ]
     joined = " ".join(p for p in parts if p)
@@ -123,6 +131,27 @@ class PriceService:
             conn=conn,
             save_to_db=True,
         )
+        # 若关键词检索无结果，回退使用 raw_candidates 中已采集的煤炉以图搜图价格信号
+        if summary.total_count == 0:
+            img_listings = _extract_image_search_listings(item, keyword)
+            if img_listings:
+                convert_to_cny(img_listings, summary.fx_rate_jpy_cny)
+                ref_min, ref_max, suggested = estimate_price_range(img_listings)
+                if conn is not None:
+                    models.add_price_records(conn, (r.to_record() for r in img_listings))
+                sold_cnt = sum(1 for x in img_listings if x.is_sold)
+                summary = PriceSummary(
+                    keyword=keyword,
+                    fx_rate_jpy_cny=summary.fx_rate_jpy_cny,
+                    total_count=len(img_listings),
+                    sold_count=sold_cnt,
+                    on_sale_count=len(img_listings) - sold_cnt,
+                    ref_price_min=ref_min,
+                    ref_price_max=ref_max,
+                    suggested_price=suggested,
+                    listings=img_listings,
+                    errors=summary.errors,
+                )
         price_fields = {
             "ref_price_min": summary.ref_price_min,
             "ref_price_max": summary.ref_price_max,
@@ -151,3 +180,34 @@ class PriceService:
             )
             results.append((item["id"], summary))
         return results
+
+
+def _extract_image_search_listings(item: dict, keyword: str) -> list[PriceListing]:
+    out: list[PriceListing] = []
+    for cand in item.get("raw_candidates") or []:
+        if not isinstance(cand, dict) or cand.get("source") != "mercari_image_search":
+            continue
+        title = str(cand.get("title") or "").strip()
+        if "専用" in title:
+            continue
+        price = cand.get("price_jpy")
+        if price is None:
+            continue
+        try:
+            price_val = float(price)
+        except (TypeError, ValueError):
+            continue
+        if price_val <= 0:
+            continue
+        out.append(
+            PriceListing(
+                keyword=keyword,
+                platform="mercari",
+                listing_title=title,
+                price_raw=price_val,
+                currency="JPY",
+                is_sold=bool(cand.get("is_sold")),
+                source_url=str(cand.get("link") or ""),
+            )
+        )
+    return out

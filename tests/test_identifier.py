@@ -120,7 +120,18 @@ def test_cli_import_identify_status(tmp_path: Path):
     db_path = tmp_path / "test.db"
     photo = _make_group_photo(tmp_path / "single.jpg")
     assert cli.main(["--db", str(db_path), "import", str(photo)]) == 0
-    assert cli.main(["--db", str(db_path), "identify", "--no-vision", "--hint", "排球少年 日向翔阳 吧唧"]) == 0
+    assert cli.main(
+        [
+            "--db",
+            str(db_path),
+            "identify",
+            "--no-vision",
+            "--no-refiner",
+            "--no-image-search",
+            "--hint",
+            "排球少年 日向翔阳 吧唧",
+        ]
+    ) == 0
     assert cli.main(["--db", str(db_path), "status"]) == 0
 
 

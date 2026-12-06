@@ -44,8 +44,17 @@
   1. **批次限定 IP 范围（IP Scoping）**：导入/识别时允许先指定本批图所属 IP 范围（如 `--ip にじさんじ`），配合该 IP 的**全角色名录（日/英/中译名）+ 常见品类词典**做强约束与纠偏，避免大海捞针和泛词查价。
   2. **先以图搜「柄名」，再锁定角色（Series-First 检索）**：谷子同一套柄都有统一的官方宣传图/商品页（边框、服饰、Logo 一致）。优先通过以图搜图锁定「柄名/官方企划」，不仅能直接拿到准确柄名和官图，还能把候选角色从 200+ 人骤降到该企划对应的少数角色（且整张合照往往同属一个柄，搜一次柄就能惠及整桌单品）。
 
-## 5. 下次新会话建议起手步骤
-1. 在 `docs/schema.md` 和 `src/models.py` 增加 `series_name`（柄名/系列名）字段，并支持 `import / identify` 指定 `--ip` 范围先验。
-2. 建立轻量化 IP 词典（首批覆盖 `にじさんじ` 与 `アイドルマスター` 角色日/英/中映射 + 品类词典），接入本地 `qwen3:30b` 约束纠偏。
-3. 落地「先搜柄再定角色」的低成本/免费以图搜图链路（压缩单品图/局部特征图 → 搜官图/柄名 → 缩小角色候选集 → 精准煤炉/骏河屋查价）。
-4. 补齐 Streamlit 可视化审核界面 + `approved` 一键导出上架包，并将代码 `git commit / push` 到 GitHub。
+## 5. 本轮架构升级已完成（Set-First / Group + Mercari 原生以图搜图 + Streamlit 审核台）
+1. **Git 本地基线**：已提交上一轮基线 `ecb2938`。
+2. **数据模型与 Group 父子结构（`docs/schema.md` & `src/models.py`）**：
+   - 新增 `series_name`（柄名/系列名）、`parent_id`（父组 ID）、`item_type`（`single`/`set_group`/`mixed_group`/`set_child`）、`sell_mode`（`undecided`/`single`/`as_set`/`split`）。
+   - 支持旧版 SQLite 自动迁列（`_ensure_columns`），新增 `list_children()`、`list_top_level_items()`、`decide_group_sell_mode()`（整套出 vs 拆单出原子决策）。
+3. **Mercari JP 原生以图搜图（`src/pricing/mercari.py`）**：
+   - 接入 `v2/entities:imageSearch` + Base64 `photoBinary` + ES256 DPoP（免公网图床、零 API 费用），自动先查已售再复用 `image_id` 查在售。
+4. **轻量 IP 词典 + 本地 `qwen3:30b` 约束纠偏（`src/identifier/catalog.py` & `src/identifier/refiner.py`）**：
+   - 内置 `にじさんじ`（彩虹社）、`学園アイドルマスター`、`アイドルマスター シャイニーカラーズ` 角色日/英/中映射与 OCR 错字纠偏，支持 `data/ip_catalog.json` 外部扩展；统一谷子品类与柄名提取规则。
+   - `import / identify` 支持 `--ip` 范围先验，自动跑通「整图判 Set / 查 Set → 切单品 → 子项继承 Group 上下文识别与查价」。
+5. **Streamlit Group 可视化审核台 + 上架包导出（`src/reviewer/web.py` & `src/reviewer/exporter.py`）**：
+   - `python -m src.cli review-ui` 启动 Group 审核界面（并排对比 Set 整套建议价 vs 拆单合计价，一键拍板整套出或勾选子项拆单出）。
+   - `python -m src.cli export` 一键导出 `approved_items.csv`、`approved_items.json`、`copy_paste_guide.md` 与整理好的商品图片包。
+   - 单元测试已扩充至 **19/19 全部通过**（`tests/test_set_group.py`）。

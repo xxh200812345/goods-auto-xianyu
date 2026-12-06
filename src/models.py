@@ -31,11 +31,15 @@ TRANSITIONS: dict[str, set[str]] = {
     "failed": {"approved"},
 }
 
+ITEM_TYPES = ("single", "set_group", "mixed_group", "set_child")
+SELL_MODES = ("undecided", "single", "as_set", "split")
+
 JSON_FIELDS = ("image_paths", "raw_candidates")
 
 UPDATABLE_FIELDS = {
     "batch_id", "image_paths", "jan_code", "raw_candidates", "ip_name",
-    "character_name", "category", "condition", "title", "description",
+    "series_name", "character_name", "category", "parent_id", "item_type",
+    "sell_mode", "condition", "title", "description",
     "ref_price_min", "ref_price_max", "suggested_price", "final_price",
     "xianyu_item_url", "error_msg",
 }
@@ -48,8 +52,12 @@ CREATE TABLE IF NOT EXISTS items (
     jan_code TEXT,
     raw_candidates TEXT,
     ip_name TEXT,
+    series_name TEXT,
     character_name TEXT,
     category TEXT,
+    parent_id INTEGER REFERENCES items(id),
+    item_type TEXT NOT NULL DEFAULT 'single',
+    sell_mode TEXT NOT NULL DEFAULT 'undecided',
     condition TEXT,
     title TEXT,
     description TEXT,
@@ -81,6 +89,13 @@ CREATE TABLE IF NOT EXISTS price_history (
 CREATE INDEX IF NOT EXISTS idx_price_keyword ON price_history(keyword);
 """
 
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("series_name", "TEXT"),
+    ("parent_id", "INTEGER"),
+    ("item_type", "TEXT NOT NULL DEFAULT 'single'"),
+    ("sell_mode", "TEXT NOT NULL DEFAULT 'undecided'"),
+)
+
 
 class InvalidTransition(ValueError):
     pass
@@ -92,7 +107,22 @@ def connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    _ensure_columns(conn)
     return conn
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """兼容旧版 SQLite 数据库，自动补齐新增列。"""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
+    changed = False
+    for col, col_def in _MIGRATION_COLUMNS:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE items ADD COLUMN {col} {col_def}")
+            changed = True
+    if changed:
+        conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_parent ON items(parent_id)")
+    conn.commit()
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -135,6 +165,82 @@ def list_items(conn: sqlite3.Connection, status: str | None = None) -> list[dict
             "SELECT * FROM items WHERE status = ? ORDER BY id", (status,)
         ).fetchall()
     return [_row_to_dict(r) for r in rows]
+
+
+def list_children(conn: sqlite3.Connection, parent_id: int) -> list[dict[str, Any]]:
+    """查询指定 Group 父项切出的所有子单品。"""
+    rows = conn.execute(
+        "SELECT * FROM items WHERE parent_id = ? ORDER BY id", (parent_id,)
+    ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def list_top_level_items(
+    conn: sqlite3.Connection,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """查询所有顶层商品（单品或 Set/混装 Group，不含子单品）。"""
+    if status is None:
+        rows = conn.execute("SELECT * FROM items WHERE parent_id IS NULL ORDER BY id").fetchall()
+    else:
+        _check_status(status)
+        rows = conn.execute(
+            "SELECT * FROM items WHERE parent_id IS NULL AND status = ? ORDER BY id",
+            (status,),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def decide_group_sell_mode(
+    conn: sqlite3.Connection,
+    group_id: int,
+    sell_mode: str,
+    *,
+    group_final_price: float | None = None,
+    selected_child_ids: list[int] | None = None,
+    child_final_prices: dict[int, float] | None = None,
+) -> dict[str, Any]:
+    """在审核阶段对一个 Group 做出决策：整套出（as_set）或拆单出（split）。"""
+    if sell_mode not in ("as_set", "split"):
+        raise ValueError(f"Group 决策仅支持 as_set / split，收到: {sell_mode}")
+    group = get_item(conn, group_id)
+    if group is None:
+        raise KeyError(f"item {group_id} not found")
+    children = list_children(conn, group_id)
+    child_prices = child_final_prices or {}
+
+    if sell_mode == "as_set":
+        price = group_final_price if group_final_price is not None else group.get("suggested_price")
+        if group["status"] == "pending_review":
+            transition(conn, group_id, "approved", sell_mode="as_set", final_price=price)
+        else:
+            update_item(conn, group_id, sell_mode="as_set", final_price=price)
+        for ch in children:
+            if ch["status"] == "pending_review":
+                transition(conn, ch["id"], "skipped", sell_mode="as_set")
+            else:
+                update_item(conn, ch["id"], sell_mode="as_set")
+    else:
+        if group["status"] == "pending_review":
+            transition(conn, group_id, "skipped", sell_mode="split")
+        else:
+            update_item(conn, group_id, sell_mode="split")
+        selected = set(selected_child_ids) if selected_child_ids is not None else {c["id"] for c in children}
+        for ch in children:
+            cid = ch["id"]
+            if cid in selected:
+                price = child_prices.get(cid, ch.get("suggested_price"))
+                if ch["status"] == "pending_review":
+                    transition(conn, cid, "approved", sell_mode="split", final_price=price)
+                else:
+                    update_item(conn, cid, sell_mode="split", final_price=price)
+            else:
+                if ch["status"] == "pending_review":
+                    transition(conn, cid, "skipped", sell_mode="split")
+                else:
+                    update_item(conn, cid, sell_mode="split")
+
+    return {"group": get_item(conn, group_id), "children": list_children(conn, group_id)}
 
 
 def update_item(conn: sqlite3.Connection, item_id: int, **fields: Any) -> None:
