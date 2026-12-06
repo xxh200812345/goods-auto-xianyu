@@ -90,3 +90,42 @@
 3. **全局 GPU 显存 ≤ 90% 硬控制**：
    - Windows 用户级持久化配置 `OLLAMA_GPU_OVERHEAD=4294967296`、`LLAMA_ARG_FIT=on`、`LLAMA_ARG_FIT_TARGET=7168`、`OLLAMA_MAX_LOADED_MODELS=1`、`OLLAMA_FLASH_ATTENTION=1`、`OLLAMA_KV_CACHE_TYPE=q8_0`、`OLLAMA_CONTEXT_LENGTH=8192`、`AI_MAX_VRAM_FRACTION=0.85`；
    - `detectors.py` / `dedup.py` 加入 `torch.cuda.set_per_process_memory_fraction(0.85)` 硬上限，实测即使开着游戏加载 `qwen3:30b`，总显存也稳定在 **87.0%（< 90%）**。
+
+## 8. 端到端链路闭环、审核台升级与下个 Session 交接清单（2026-12-06 晚间，已推送至 `38f1b6d`）
+
+### 8.1 本轮已实现并推送（`pytest` 26/26 全过）
+1. **双主力 IP 角色参考图特征库已建好（`data/char_gallery/`，gitignored）**：
+   - `学マス (gakumas)`：12 位角色 / 67 张原型图（`gakumas_50` 满血双组复测：A 组角色 **88.9%**、品类 **97.8%**、三项全对 **86.7%**，且证实关闭 `qwen3:30b` 核心准确率完全一致、显存省一半）；
+   - `彩虹社 (nijisanji)`：57 位角色 / 242 张原型图；
+   - `catalog.py` 新增 **偶像梦幻祭（`あんスタ` / `enstars`）** 32 位核心角色词典。
+2. **端到端主链路闭环（`models.py` / `service.py` / `cli.py`）**：
+   - SQLite 自动迁列新增 `quantity`、`confidence`、`confidence_tier`、`confidence_notes`、`accuracy_check`；
+   - `identify` 自动串通 **Grounding DINO 切图（同步存 `*_debug.jpg` + `*_boxes.json`）→ DINOv2 单图内去重（记 `quantity`）→ CCIP 角色特征库 + 煤炉以图搜图 + 词典投票 → 置信度打分**；
+   - 新增 **外部切图解耦入口**：`python -m src.cli import <外部切图目录> --from-crops [--dedup-backend phash]`，支持 WorkBuddy/手机抠图等任意外部切图直接接后半程；
+   - `surugaya.py` 修复长关键词带 `セット` 返回 404 的问题（自动精简回退）。
+3. **去重防误合并（`dedup.py`）**：
+   - 新增中心 80% 区域 **HSV 颜色直方图门控（`color_gate_threshold=0.55`）**，已实测修复 Group #2（`IMG20250420223859`）中 `#01`（棕发红袋）被误并进 `#02~#04`（绿发紫袋）的问题。
+4. **可视化审核台与双轨导出包（`src/reviewer/web.py` & `exporter.py`）**：
+   - 全图强制 EXIF 方向矫正；
+   - 合照区域升级为 **外部独立顶栏 + 无损 SVG 矢量叠层**（绝不遮挡 `#01` 编号，实线=进入检测，虚线+`#01→#03`=去重归并），配合克制中性灰+柔和红绿灯配色，支持侧边栏自定义字号与配色；
+   - 新增置信度红绿灯筛选（含子单品联动过滤）、低置信置顶、一键批量批准高置信单品、每条单品 **准确度打卡** 与 **煤炉 Top-3 原链接/售价 + CCIP Top-2 依据**；
+   - 一键导出升级为双轨包：**`report.html`**（离线可视化细节报告）+ **`automation_payload.json`**（Schema v1.0 自动化标准文件）+ `approved_items.csv` + `copy_paste_guide.md` + `images/`。
+5. **本地运行态与数据产物**：
+   - 3 张小样库：`data/pilot_3photos.db`（Streamlit 审核台当前挂在 `http://localhost:8502`）；
+   - 47 张真实合集全量库：`data/batch_47_full.db`（47/47 识别已全完，产出 380 款唯一子单品 / 629 件实物；查价正最后收尾中，查完后可直接把审核台切换到该库）。
+
+### 8.2 尚未实现 / 下个 Session 优先级待办
+1. **【P0】验收 `data/batch_47_full.db` 全量结果并导出正式报告包**：
+   - 等 47 张查价跑完后，在审核台切到 `data/batch_47_full.db` 抽检置信度分布、导出 `report.html` 与 `automation_payload.json`；
+   - 顺手评估新加的 HSV 颜色门控是否需要针对 47 张重跑一次去重（本次 47 张识别是在加颜色门控之前启动的）。
+2. **【P1】升级为「5 页一站式可视化工作台 + 一键启动 `.bat`」（告别命令行）**：
+   - 将现有 CLI 收口进 Streamlit 5 标签页：**① 导入与切图（含实时进度条/Log）→ ② 去重与数量核对（支持复数簇手动拆分）→ ③ 审核与导出台 → ④ 角色特征库 & 报告中心 → ⑤ 设置与一键网络/硬件体检**；
+   - 配套双击即用的 `启动工作台.bat`。
+3. **【P1】无独显 / 普通用户轻装分发包**：
+   - 补 `.env.laptop.example` 模板与 `vision.py` 云端 OpenAI 兼容视觉接口；
+   - 打包预建好的 `.npz` 角色特征库（学マス + 彩虹社 + 后续补建的 `あんスタ`/`シャニマス`），实现普通电脑零显卡开箱即用。
+4. **【P2】按需扩充其他 IP 特征库**：
+   - `python -m src.cli gallery build --ip あんスタ --per-char 5 --no-official`
+   - `python -m src.cli gallery build --ip シャニマス --per-char 5 --no-official`
+5. **【P3】闲鱼真机 / MuMu 12 自动发布联调（`src/publisher/xianyu.py`）**：
+   - 待实名账号就绪后抓取真实控件树（`dump-ui`），直接消费已产出的 `automation_payload.json` 完成真机自动填单。
