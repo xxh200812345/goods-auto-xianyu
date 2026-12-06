@@ -349,7 +349,7 @@ class IdentifierService:
                     primary_img,
                     crop_dir,
                     backend=self.crop_backend,
-                    save_debug=True,
+                    save_debug=False,
                 )
             except Exception:
                 cropped = [primary_img]

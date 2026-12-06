@@ -76,13 +76,17 @@ def crop_goods_photo_detailed(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # 始终输出轻量坐标 JSON（*_boxes.json），供 HTML/SVG 前端无损叠层，不修改原图本身
+    _save_boxes_json(img.size, boxes, out_dir / f"{src.stem}_boxes.json", backend_name=det.name)
+
     debug_path: Path | None = None
     if save_debug or debug_dir is not None:
         dbg_root = Path(debug_dir) if debug_dir is not None else out_dir
         dbg_root.mkdir(parents=True, exist_ok=True)
         debug_path = dbg_root / f"{src.stem}_debug.jpg"
         save_debug_overlay(img, boxes, debug_path, backend_name=det.name)
-        _save_boxes_json(img.size, boxes, dbg_root / f"{src.stem}_boxes.json", backend_name=det.name)
+        if dbg_root != out_dir:
+            _save_boxes_json(img.size, boxes, dbg_root / f"{src.stem}_boxes.json", backend_name=det.name)
 
     if len(boxes) <= 1 and not force_crop_single:
         return CropResult(

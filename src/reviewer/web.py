@@ -149,6 +149,7 @@ def _render_svg_annotated_photo(
     *,
     main_bg: str = "#0f172a",
     main_fg: str = "#ffe600",
+    font_scale: float = 1.0,
 ) -> str | None:
     """用外部 HTML 标题栏 + 无损 SVG 矢量叠层渲染切图框标与去重去向，绝不遮挡原图内容。"""
     try:
@@ -174,7 +175,7 @@ def _render_svg_annotated_photo(
             merged_to[str(dt)] = rep_tag
 
     stroke_w = max(5, int(round(min(w, h) / 200)))
-    font_sz = max(36, int(round(min(w, h) / 22)))
+    font_sz = max(28, int(round(min(w, h) / 22 * max(0.75, min(1.6, font_scale)))))
     svg_elems: list[str] = []
 
     for b in boxes:
@@ -495,6 +496,7 @@ def _render_group_card(
                     dedup_trace,
                     main_bg=main_bg,
                     main_fg=main_fg,
+                    font_scale=font_px / 15.0,
                 )
                 if svg_html:
                     st.markdown(svg_html, unsafe_allow_html=True)

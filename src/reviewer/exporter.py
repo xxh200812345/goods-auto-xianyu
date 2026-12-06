@@ -68,6 +68,7 @@ def export_approved_pack(
         acc_counts[acc_check] += 1
 
         mercari_refs = _extract_mercari_refs(item)
+        crop_boxes = _load_item_boxes(item)
 
         rec = {
             "id": item["id"],
@@ -120,6 +121,7 @@ def export_approved_pack(
                 "image_files": copied_imgs,
                 "image_abs_paths": abs_imgs,
                 "mercari_refs": mercari_refs[:3],
+                "crop_boxes": crop_boxes,
             }
         )
 
@@ -210,6 +212,27 @@ def export_approved_pack(
     }
 
 
+def _load_item_boxes(item: dict[str, Any]) -> dict[str, Any] | None:
+    """尝试查找该商品原图对应的 *_boxes.json 坐标（用于 report.html 纯 SVG 无损叠层）。"""
+    img_paths = item.get("image_paths") or []
+    if not img_paths:
+        return None
+    orig_stem = Path(img_paths[0]).stem
+    boxes_name = f"{orig_stem}_boxes.json"
+    cands: list[Path] = [Path(img_paths[0]).parent / boxes_name]
+    batch_id = str(item.get("batch_id") or "").strip()
+    if batch_id:
+        cands.append(Path("data") / "cropped" / batch_id / f"item_{item['id']}" / boxes_name)
+        cands.append(Path("data") / "cropped" / batch_id / boxes_name)
+    for p in cands:
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+    return None
+
+
 def _extract_mercari_refs(item: dict[str, Any]) -> list[dict[str, Any]]:
     refs: list[dict[str, Any]] = []
     for c in item.get("raw_candidates") or []:
@@ -239,11 +262,31 @@ def _render_report_html(payload: dict[str, Any]) -> str:
         pct = int(round(float(it["confidence"]["score"]) * 100))
         notes = html.escape(str(it["confidence"]["notes"] or ""))
         q = it["quad"]
-        img_tag = (
-            f'<img src="{html.escape(it["image_files"][0])}" alt="item"/>'
-            if it["image_files"]
-            else '<div class="no-img">无图</div>'
-        )
+        if it["image_files"]:
+            svg_overlay = ""
+            cb = it.get("crop_boxes")
+            if isinstance(cb, dict) and cb.get("width") and cb.get("height") and cb.get("boxes"):
+                bw_tot, bh_tot = int(cb["width"]), int(cb["height"])
+                sw = max(6, int(round(min(bw_tot, bh_tot) / 180)))
+                fsz = max(40, int(round(min(bw_tot, bh_tot) / 18)))
+                rects = []
+                for b in cb["boxes"]:
+                    bx1, by1, bx2, by2 = int(b["x1"]), int(b["y1"]), int(b["x2"]), int(b["y2"])
+                    tag = f"#{int(b['index']):02d}"
+                    rects.append(
+                        f'<rect x="{bx1}" y="{by1}" width="{max(1, bx2 - bx1)}" height="{max(1, by2 - by1)}" '
+                        f'fill="none" stroke="#00e5ff" stroke-width="{sw}"/>'
+                        f'<rect x="{bx1}" y="{max(0, by1 - int(fsz * 1.3))}" width="{int(fsz * 2.1)}" height="{int(fsz * 1.3)}" rx="6" fill="#0f172a"/>'
+                        f'<text x="{bx1 + int(fsz * 1.05)}" y="{max(int(fsz * 0.95), by1 - int(fsz * 0.3))}" '
+                        f'text-anchor="middle" font-size="{fsz}" font-weight="700" fill="#ffe600">{tag}</text>'
+                    )
+                svg_overlay = (
+                    f'<svg class="box-overlay" viewBox="0 0 {bw_tot} {bh_tot}" '
+                    f'style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;">{"".join(rects)}</svg>'
+                )
+            img_tag = f'<img src="{html.escape(it["image_files"][0])}" alt="item"/>{svg_overlay}'
+        else:
+            img_tag = '<div class="no-img">无图</div>'
         ref_links = ""
         if it["mercari_refs"]:
             li = []
@@ -300,7 +343,7 @@ def _render_report_html(payload: dict[str, Any]) -> str:
   .filters button {{ border:1px solid #d1d5db; background:#fff; padding:6px 14px; border-radius:999px; cursor:pointer; font-size:13px; }}
   .filters button.active {{ background:#111827; color:#fff; border-color:#111827; }}
   .card {{ display:flex; gap:16px; background:#fff; border-radius:12px; padding:14px; margin-bottom:12px; box-shadow:0 1px 3px rgba(0,0,0,.06); }}
-  .thumb {{ width:128px; height:128px; flex:0 0 128px; border-radius:8px; overflow:hidden; background:#f3f4f6; display:flex; align-items:center; justify-content:center; }}
+  .thumb {{ position:relative; width:128px; height:128px; flex:0 0 128px; border-radius:8px; overflow:hidden; background:#f3f4f6; display:flex; align-items:center; justify-content:center; }}
   .thumb img {{ width:100%; height:100%; object-fit:cover; }}
   .body {{ flex:1; min-width:0; }}
   .row-top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:6px; }}
@@ -337,16 +380,23 @@ def _render_report_html(payload: dict[str, Any]) -> str:
     <button onclick="filterTier('low', this)">🔴 仅低置信 ({tiers['low']})</button>
     <button onclick="filterTier('medium', this)">🟡 仅中置信 ({tiers['medium']})</button>
     <button onclick="filterTier('high', this)">🟢 仅高置信 ({tiers['high']})</button>
+    <button id="btn-svg" onclick="toggleBoxes(this)" style="margin-left:auto;">隐藏原图 SVG 框标</button>
   </div>
   <div id="list">{"".join(cards_html)}</div>
 </div>
 <script>
 function filterTier(tier, btn) {{
-  document.querySelectorAll('.filters button').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.filters button:not(#btn-svg)').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   document.querySelectorAll('.card').forEach(c => {{
     c.style.display = (tier === 'all' || c.dataset.tier === tier) ? 'flex' : 'none';
   }});
+}}
+let showSvg = true;
+function toggleBoxes(btn) {{
+  showSvg = !showSvg;
+  document.querySelectorAll('.box-overlay').forEach(el => {{ el.style.display = showSvg ? 'block' : 'none'; }});
+  btn.textContent = showSvg ? '隐藏原图 SVG 框标' : '显示原图 SVG 框标';
 }}
 </script>
 </body>
