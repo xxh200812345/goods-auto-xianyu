@@ -129,3 +129,31 @@
    - `python -m src.cli gallery build --ip シャニマス --per-char 5 --no-official`
 5. **【P3】闲鱼真机 / MuMu 12 自动发布联调（`src/publisher/xianyu.py`）**：
    - 待实名账号就绪后抓取真实控件树（`dump-ui`），直接消费已产出的 `automation_payload.json` 完成真机自动填单。
+
+---
+
+## 9. P1 一站式工作台落地、真实全量实测调优与公开仓库交接（2026-12-07 凌晨，已公开至 GitHub）
+
+### 9.1 本轮已完成并验证（`pytest` 31/31 全过）
+1. **5 页一站式可视化工作台 + 双击启动（`src/reviewer/web.py` / `workbench_tabs.py` / `workbench_ops.py` / `启动工作台.bat`）**：
+   - **① 导入与识别切图**：支持拖拽上传 / Windows 原生文件夹选择 / 外部已切图 `--from-crops`，默认关闭测试模式直出「🚀 一键开始导入、识别与查价」+ 实时进度与日志；开启「🧪 测试模式」可按 4 步单步执行并支持「🗑️ 撤销当前批次（后悔药）」与历史批次自动续跑，且一键全流程与分步测试 100% 复用同一套 4 步函数。
+   - **② 切图与去重总览**：精简为纯展示报告视图（左总图 SVG 框标 + 右切图合并去向），支持批次倒序下拉 + 每页 5 组分页。
+   - **③ 审核与导出台**：按需单页渲染 + 批次下拉 + 每页 5 组分页（47 张大批次 1.5s 丝滑切换）；无损防重叠 SVG 框标 + `🔍 放大核对原图` 弹窗；移除互斥「整套/拆单」与保存按钮，改为**全字段即时自动保存 + 输入框下方实时「修改前 → 修改后」琥珀色对比条**。
+   - **④ 导出报告中心**：移除用户端特征库训练界面，改为按批次一键导出（**免强制审批，同时包含整套与全部拆单单品**，亦支持仅导出已审批）+ 历史导出倒序折叠列表。
+   - **⑤ 设置与一键体检**：收口审核台 SVG 框标样式设置、`.env` 可视化编辑（含「无独显笔记本」一键预设）、GPU/Ollama/云端 API/煤炉/骏河屋/汇率/特征库一键体检与实时运行日志（`data/logs/workbench.log`）。
+2. **第 2 步自动扶正方向（`auto_orient_crops_in_dir`）**：
+   - 基于 `dghs-imgutils` `detect_faces` 4 角度检测，自动将倒置/横拍合照整组统一扶正，并在 `*_boxes.json` 无损记录 `display_rotate_cw`（不改动用户原始相册照片），避免本来是正的合照被单图噪声误转。
+3. **离线自包含可编辑交互式 `report.html`（`src/reviewer/exporter.py`）**：
+   - 所有图片按扶正方向压缩内嵌为 Base64 Data URI（单文件任意位置双击零裂图）；按「合照整套 + 拆单子单品」层级排布；支持点击任意图全屏放大核对（含框标切换）、全字段在线编辑（实时 `修改前 → 修改后` + 自动重算拆单合计与总估值 + `localStorage` 自动防丢）以及一键二次导出修改后的 HTML / JSON / CSV。
+4. **无独显轻装与稳定性加固**：
+   - `src/identifier/vision.py` 新增 `OpenAIVisionIdentifier` 与 `create_vision_identifier("auto")` 自动回退工厂，新增 `.env.laptop.example`；
+   - `step_identify_only` 增加单条异常捕获与 `status == "raw"` 实时复查，避免本地 Ollama 偶发 500 中断整批任务；移除 `st.dataframe` 避免 `numpy 1.26.4` 与 `pyarrow` 冲突。
+5. **仓库已公开**：`https://github.com/xxh200812345/goods-auto-xianyu`（Public）。
+
+### 9.2 留给后续协作者 / 朋友的优先续写项
+1. **【P2】补建更多 IP 角色特征库与词典**：
+   - 已有词典但尚未建 `.npz` 特征库：`あんスタ`（偶像梦幻祭）、`シャニマス`（闪耀色彩），可直接跑 `python -m src.cli gallery build --ip <IP> --per-char 5 --no-official`。
+2. **【P2】识别准确率持续迭代**：
+   - 结合 `data/logs/workbench.log` 中偶发低置信/空角色条目，补充 `src/identifier/catalog.py` 别名与柄名正则，或扩展云端 Vision / 多图交叉投票。
+3. **【P3】闲鱼真机 / MuMu 12 自动发布联调（`src/publisher/xianyu.py`）**：
+   - 待实名账号就绪后使用 `python -m src.cli device dump-ui` 抓取闲鱼真实发布页控件树，直接消费 `automation_payload.json`（Schema v1.0）完成真机填单与存草稿。

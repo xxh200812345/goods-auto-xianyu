@@ -1,33 +1,30 @@
-# AGENTS.md — 本地 AI Coding CLI 开发指南
+# AGENTS.md — 协作者 & AI Coding CLI 开发指南
 
-本文件用于指导本地 AI 编程助手（Claude Code / Gemini CLI / Codex CLI 等）理解项目边界、数据契约与开发约束。
+本文件用于帮助接手本项目的开发者或本地 AI 编程助手（Claude Code / Gemini CLI / Codex CLI / Antigravity 等）快速理解项目边界、数据契约与已踩过的坑。
 
 ## 1. 核心架构原则
 
 1. **三段式解耦**：
-   - `identifier`（识别整理）、`pricing`（查价/比价库）、`publisher`（真机上架）之间严禁直接耦合，必须通过 `data/` 下的标准 SQLite 数据库或标准化 JSON/CSV 进行数据交换。
-2. **强制人工确认卡点（Human-in-the-Loop）**：
-   - **安全红线**：`publisher` 模块在执行发布动作前，必须校验商品状态是否为 `approved`。严禁绕过 `reviewer` 直接将大模型生成的结果自动发布到闲鱼公域。
-   - 默认提供 `dry_run`（仅打印操作步骤）与 `save_draft`（闲鱼存草稿箱）模式，调试阶段严禁直接点“确认发布”。
-3. **反风控约束（Publisher）**：
-   - 真机操作必须加入随机延迟（例如操作间隔 `random.uniform(1.2, 3.5)` 秒，单品发布间隔 `15~45` 秒）。
-   - 优先通过控件文本/ResourceId（`uiautomator2`）定位，避免写死屏幕绝对坐标，以便适配不同分辨率或闲鱼小版本更新。
+   - `identifier`（切图/去重/识别）、`pricing`（跨平台查价）、`reviewer`（可视化工作台与交互报告导出）、`publisher`（真机上架）通过 `data/*.db`（SQLite）和 `automation_payload.json`（Schema v1.0）解耦交换数据。
+2. **人工复核与真机发布安全边界**：
+   - **报告导出免强制审批**：`reviewer/exporter.py` 支持直接导出某批次的「整套 + 拆单单品」完整交互报告（`statuses=("approved", "pending_review", "identified", "skipped")`），也支持仅导出人工已批准商品。
+   - **真机发布安全红线**：`publisher` 模块执行真机发布前必须校验状态或人工确认结果，默认提供 `dry_run` 与 `save_draft`（存草稿箱）模式，调试阶段严禁直接公域发布。
+3. **不修改用户原始相册照片**：
+   - 切图/旋转扶正仅作用于 `data/cropped/` 下的工作副本；总图预览旋转通过 `*_boxes.json` 中的 `display_rotate_cw`（`0 / 90 / 180 / 270`）无损记录，前端 SVG 与导出 HTML 同步变换坐标。
 
-## 2. 技术栈约定
+## 2. 当前技术栈与关键约定
 
-- **语言**：Python 3.10+
-- **真机控制**：`uiautomator2` + `adb`（针对华为 P40 EMUI / HarmonyOS 2~4）
-- **图像处理与条码**：`opencv-python` / `Pillow` + `pyzbar`（JAN 条码识别）
-- **数据存储**：`sqlite3`（或 `SQLAlchemy`）+ `pandas`（导出核对表）
-- **确认界面（可选）**：前期用终端富文本确认（`rich`）或极简本地 Web（`streamlit` / `FastAPI` + HTML），做到“看图+改价+一键回车确认”。
-- **配置管理**：所有 API Key、ADB 设备号通过 `.env` 读取，严禁硬编码密钥。
+- **Python**：3.12（虚拟环境 `.venv`）
+- **切图**：`src/identifier/detectors.py` + `cropper.py`（主力 `grounding_dino`，兼容 `openai` / `ollama` / `opencv` 可插拔后端，输出 `*_boxes.json`）
+- **方向扶正与去重**：`workbench_ops.py` 中 4 角度二次元人脸检测（`dghs-imgutils` `detect_faces`）+ `dedup.py`（`dinov2` / `phash` + HSV 颜色直方图门控）
+- **视觉识图与特征库**：`vision.py`（`OllamaVisionIdentifier` 本地免费 + `OpenAIVisionIdentifier` 云端 OpenAI 兼容自动回退）+ `char_gallery.py`（CCIP 角色特征库）+ `catalog.py` / `refiner.py`
+- **查价**：`pricing/mercari.py`（Mercari JP 原生以图搜图与搜索 + ES256 DPoP）、`pricing/surugaya.py`、`pricing/fx.py`、`pricing/estimator.py`
+- **工作台与导出**：`reviewer/web.py` + `workbench_tabs.py` + `workbench_ops.py`（Streamlit 5 页按需单页渲染 + 分页 + 实时自动保存 diff + 结构化日志 `data/logs/workbench.log`）+ `exporter.py`（单文件 Base64 自包含、可编辑可放大 `report.html` + `automation_payload.json`）
+- **配置管理**：所有 API Key、模型与后端配置通过 `.env` 读取（见 `.env.example` 与无独显模板 `.env.laptop.example`），严禁硬编码密钥。
 
-## 3. 推荐给 AI CLI 的分阶段指令
+## 3. 已踩过的坑（续写必读）
 
-开发时请按以下顺序推进，每次只专注完成一个 Phase 并附带单元测试或 `--dry-run` 验证：
-
-1. **Step 1 — 初始化数据层与状态机**：根据 `docs/schema.md` 在 `src/models.py` 实现 SQLite 表结构与状态流转方法。
-2. **Step 2 — 跑通 P40 真机连接与闲鱼草稿发布（最急需求）**：在 `src/publisher/` 实现基于 `uiautomator2` 的闲鱼 App 打开、传图、填标题描述、填价格、存草稿/发布流程，先用 1 条测试数据跑通。
-3. **Step 3 — 实现上架前确认工具**：在 `src/reviewer/` 实现本地核对工具，展示图片路径、标题、文案、建议价格，支持用户输入 `y` 确认、改价或跳过，将状态更新为 `approved`。
-4. **Step 4 — 接入识图与大模型清洗**：在 `src/identifier/` 实现合照切图、JAN 码扫描、Google Lens API 调用及 LLM 清洗模板。
-5. **Step 5 — 接入查价与独立比价库**：在 `src/pricing/` 实现实时查价，并在后续版本扩展定时采集与历史行情表。
+1. **避免在 Streamlit 中使用 `st.dataframe` / `st.table`**：`.venv` 为兼容 `torch`/`opencv` 使用 `numpy 1.26.4`，调用 `st.dataframe` 会触发 `pyarrow` 报 `NumPy 2.0` 冲突；表格统一用 Markdown 表格或容器卡片渲染。
+2. **避免在 Streamlit 中用 `st.html()` 渲染 `<svg>`**：Streamlit 1.68 的 `st.html` 会被 DOMPurify 剥离 `<svg>` 标签，SVG 矢量叠层请使用 `st.markdown(..., unsafe_allow_html=True)`。
+3. **大批量（47+ 张图）性能优化**：不要用 `st.tabs`（会每次重算全部 5 页），已改为顶部单页导航；Tab 2 / Tab 3 必须保留「批次下拉框 + 每页 5 组分页」，避免浏览器 DOM 过载卡顿。
+4. **测试与提交**：修改后请运行 `.venv\Scripts\python -m pytest -q`（当前 31/31 全通过），并确认无 `.env` / `*.db` / 个人图片进入暂存区。

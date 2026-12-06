@@ -879,21 +879,27 @@ def step_identify_only(
         for g in raw_tops:
             done += 1
             cb(done / total_tasks * 0.95, f"[{done}/{total_tasks}] 识别顶层 #{g['id']}...")
+            cur_g = models.get_item(conn, g["id"])
+            if not cur_g or cur_g["status"] != "raw":
+                continue
             has_kids = bool(models.list_children(conn, g["id"]))
-            it = svc.identify_item(
-                conn,
-                g["id"],
-                ip_scope=ip_clean,
-                condition=condition,
-                split_groups=not has_kids,
-            )
-            log_event(
-                "step3_identify",
-                f"顶层 #{g['id']} -> {it.get('title') or '(无标题)'}",
-                ip=it.get("ip_name"),
-                series=it.get("series_name"),
-                conf=it.get("confidence"),
-            )
+            try:
+                it = svc.identify_item(
+                    conn,
+                    g["id"],
+                    ip_scope=ip_clean,
+                    condition=condition,
+                    split_groups=not has_kids,
+                )
+                log_event(
+                    "step3_identify",
+                    f"顶层 #{g['id']} -> {it.get('title') or '(无标题)'}",
+                    ip=it.get("ip_name"),
+                    series=it.get("series_name"),
+                    conf=it.get("confidence"),
+                )
+            except Exception as exc:
+                log_event("step3_identify", f"顶层 #{g['id']} 识别失败（已跳过继续）: {exc}", level="ERROR")
 
         # 重新查询所有仍为 raw 的子项（兼容 Step 2 已切好的子项）
         raw_children = [
@@ -903,6 +909,9 @@ def step_identify_only(
         for ch in raw_children:
             done += 1
             cb(min(0.98, done / max(1, total_tasks)), f"[{done}/{max(done, total_tasks)}] 识别子项 #{ch['id']}...")
+            cur_ch = models.get_item(conn, ch["id"])
+            if not cur_ch or cur_ch["status"] != "raw":
+                continue
             parent = models.get_item(conn, ch["parent_id"]) if ch.get("parent_id") else None
             p_ctx = (
                 {
@@ -913,20 +922,23 @@ def step_identify_only(
                 if parent
                 else None
             )
-            it = svc.identify_item(
-                conn,
-                ch["id"],
-                ip_scope=ip_clean or (parent.get("ip_name") if parent else None),
-                parent_context=p_ctx,
-                condition=condition,
-                split_groups=False,
-            )
-            log_event(
-                "step3_identify",
-                f"子项 #{ch['id']} -> {it.get('character_name') or '-'} | {it.get('category') or '-'} | {it.get('title') or ''}",
-                conf=it.get("confidence"),
-                tier=it.get("confidence_tier"),
-            )
+            try:
+                it = svc.identify_item(
+                    conn,
+                    ch["id"],
+                    ip_scope=ip_clean or (parent.get("ip_name") if parent else None),
+                    parent_context=p_ctx,
+                    condition=condition,
+                    split_groups=False,
+                )
+                log_event(
+                    "step3_identify",
+                    f"子项 #{ch['id']} -> {it.get('character_name') or '-'} | {it.get('category') or '-'} | {it.get('title') or ''}",
+                    conf=it.get("confidence"),
+                    tier=it.get("confidence_tier"),
+                )
+            except Exception as exc:
+                log_event("step3_identify", f"子项 #{ch['id']} 识别失败（已跳过继续）: {exc}", level="ERROR")
 
         elapsed = round(time.time() - t0, 2)
         cb(1.0, f"Step 3 识别完成：共识别 {done} 条（耗时 {elapsed}s）")

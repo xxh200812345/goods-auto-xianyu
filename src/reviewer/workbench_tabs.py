@@ -556,6 +556,9 @@ def render_tab_import(
             prog = st.progress(0.0, text="开始补识别...")
             for idx, it in enumerate(raw_items, start=1):
                 prog.progress(idx / len(raw_items), text=f"正在识别 #{it['id']} ({idx}/{len(raw_items)})...")
+                cur_it = models.get_item(conn, it["id"])
+                if not cur_it or cur_it["status"] != "raw":
+                    continue
                 try:
                     svc.identify_item(conn, it["id"], ip_scope=ip_scope or it.get("ip_name") or None, split_groups=False)
                 except Exception as exc:
@@ -660,115 +663,133 @@ def render_tab_dedup(
         st.info("当前数据库下暂无切图与去重记录。请先在「① 导入与识别切图」执行第 2 步切图与去重。")
         return
 
-    # 按该批次内最大 Group ID 倒序排列（最新批次在最前面）
+    # 按该批次内最大 Group ID 倒序排列（最新批次在最前面），通过下拉框 + 分页避免 47 张大批次卡死浏览器
     sorted_batches = sorted(
         batches.items(),
         key=lambda kv: max(int(entry["group"]["id"]) for entry in kv[1]),
         reverse=True,
     )
+    batch_keys = [bid for bid, _ in sorted_batches]
+    batch_map = dict(sorted_batches)
 
-    for b_idx, (bid, entries) in enumerate(sorted_batches):
-        entries.sort(key=lambda e: int(e["group"]["id"]))
-        batch_total_crops = sum(
-            int(e["manifest"].get("total_crops") or sum(len(c.get("members") or []) for c in e["clusters"]))
-            for e in entries
+    def _fmt_t2_batch(b: str) -> str:
+        ents = batch_map[b]
+        tc = sum(int(e["manifest"].get("total_crops") or sum(len(c.get("members") or []) for c in e["clusters"])) for e in ents)
+        uq = sum(len(e["clusters"]) for e in ents)
+        tag = " · 最新" if b == batch_keys[0] else ""
+        return f"📦 {b}{tag} ｜ {len(ents)} 组合照 ｜ 切出 {tc} 框 → 去重 {uq} 款"
+
+    bcol, pcol = st.columns([2.4, 1.0])
+    sel_bid = bcol.selectbox(
+        "选择要查看的批次（按最新倒序）",
+        batch_keys,
+        index=0,
+        format_func=_fmt_t2_batch,
+        key="tab2_selected_batch",
+    )
+    entries = sorted(batch_map[sel_bid], key=lambda e: int(e["group"]["id"]))
+    page_size = 5
+    total_pages = max(1, (len(entries) + page_size - 1) // page_size)
+    cur_page = int(
+        pcol.number_input(
+            f"页码（共 {total_pages} 页 · 每页 {page_size} 组）",
+            min_value=1,
+            max_value=total_pages,
+            value=1,
+            step=1,
+            key=f"tab2_page_{sel_bid}",
         )
-        batch_unique = sum(len(e["clusters"]) for e in entries)
-        id_list_txt = " / ".join(f"#{e['group']['id']}" for e in entries)
-        newest_tag = " · 最新" if b_idx == 0 else ""
+    )
+    page_entries = entries[(cur_page - 1) * page_size : cur_page * page_size]
 
-        with st.expander(
-            f"📦 批次 `{bid}`{newest_tag} ｜ 含 {len(entries)} 组合照（{id_list_txt}）｜ 切出 {batch_total_crops} 框 → 去重 {batch_unique} 款",
-            expanded=(b_idx == 0),
-        ):
-            for entry in entries:
-                g = entry["group"]
-                children = entry["children"]
-                manifest_path = entry["manifest_path"]
-                manifest = entry["manifest"]
-                clusters = entry["clusters"]
-                multi_clusters = entry["multi_clusters"]
-                target_clusters = entry["target_clusters"]
+    for entry in page_entries:
+        g = entry["group"]
+        children = entry["children"]
+        manifest_path = entry["manifest_path"]
+        manifest = entry["manifest"]
+        clusters = entry["clusters"]
+        multi_clusters = entry["multi_clusters"]
+        target_clusters = entry["target_clusters"]
 
-                gid = g["id"]
-                crop_dir = manifest_path.parent.parent
-                total_crops = int(manifest.get("total_crops") or sum(len(c.get("members") or []) for c in clusters))
+        gid = g["id"]
+        crop_dir = manifest_path.parent.parent
+        total_crops = int(manifest.get("total_crops") or sum(len(c.get("members") or []) for c in clusters))
 
-                with st.container(border=True):
-                    st.markdown(
-                        f"#### 合照组 #{gid} — {g.get('title') or '(未命名合照)'}  "
-                        f"（切出 **{total_crops}** 框 → 去重后 **{len(clusters)}** 款，其中 **{len(multi_clusters)}** 款发生合并）"
-                    )
-                    col_overview, col_flow = st.columns([1.15, 1.85])
+        with st.container(border=True):
+            st.markdown(
+                f"#### 合照组 #{gid} — {g.get('title') or '(未命名合照)'}  "
+                f"（切出 **{total_crops}** 框 → 去重后 **{len(clusters)}** 款，其中 **{len(multi_clusters)}** 款发生合并）"
+            )
+            col_overview, col_flow = st.columns([1.15, 1.85])
 
-                    # 左侧：总图（带 SVG 框标）
-                    with col_overview:
-                        imgs = g.get("image_paths") or []
-                        rendered_svg = False
-                        if imgs and render_svg_fn and find_boxes_fn and load_trace_fn:
-                            boxes_p = find_boxes_fn(g, children)
-                            trace = load_trace_fn(g, children)
-                            if boxes_p is not None:
-                                svg_html = render_svg_fn(
-                                    imgs[0],
-                                    boxes_p,
-                                    trace,
-                                    main_bg=str(s_cfg["main_bg"]),
-                                    main_fg=str(s_cfg["main_fg"]),
-                                    box_color=str(s_cfg.get("box_color", "#00e5ff")),
-                                    font_scale=float(s_cfg["font_scale"]),
-                                    stroke_scale=float(s_cfg["stroke_scale"]),
-                                    show_merged=bool(s_cfg.get("show_merged", True)),
-                                    show_labels=bool(s_cfg.get("show_labels", True)),
-                                    max_dim=1400,
-                                )
-                                if svg_html:
-                                    st.markdown(svg_html, unsafe_allow_html=True)
-                                    rendered_svg = True
-                        if not rendered_svg and imgs:
-                            data = load_img_fn(imgs[0], max_dim=1400)
-                            if data:
-                                st.image(data, width="stretch")
+            # 左侧：总图（带 SVG 框标）
+            with col_overview:
+                imgs = g.get("image_paths") or []
+                rendered_svg = False
+                if imgs and render_svg_fn and find_boxes_fn and load_trace_fn:
+                    boxes_p = find_boxes_fn(g, children)
+                    trace = load_trace_fn(g, children)
+                    if boxes_p is not None:
+                        svg_html = render_svg_fn(
+                            imgs[0],
+                            boxes_p,
+                            trace,
+                            main_bg=str(s_cfg["main_bg"]),
+                            main_fg=str(s_cfg["main_fg"]),
+                            box_color=str(s_cfg.get("box_color", "#00e5ff")),
+                            font_scale=float(s_cfg["font_scale"]),
+                            stroke_scale=float(s_cfg["stroke_scale"]),
+                            show_merged=bool(s_cfg.get("show_merged", True)),
+                            show_labels=bool(s_cfg.get("show_labels", True)),
+                            max_dim=1400,
+                        )
+                        if svg_html:
+                            st.markdown(svg_html, unsafe_allow_html=True)
+                            rendered_svg = True
+                if not rendered_svg and imgs:
+                    data = load_img_fn(imgs[0], max_dim=1400)
+                    if data:
+                        st.image(data, width="stretch")
 
-                    # 右侧：切图与合并过程卡片（纯展示报告风格）
-                    with col_flow:
-                        for cl in target_clusters:
-                            members = cl.get("members") or []
-                            rep_fname = str(cl.get("representative_filename") or Path(str(cl.get("representative") or "")).name)
-                            rep_m = re.search(r"_crop_(\d+)", rep_fname, re.IGNORECASE)
-                            rep_tag = f"#{int(rep_m.group(1)):02d}" if rep_m else rep_fname
-                            min_sim = cl.get("min_similarity")
+            # 右侧：切图与合并过程卡片（纯展示报告风格）
+            with col_flow:
+                for cl in target_clusters:
+                    members = cl.get("members") or []
+                    rep_fname = str(cl.get("representative_filename") or Path(str(cl.get("representative") or "")).name)
+                    rep_m = re.search(r"_crop_(\d+)", rep_fname, re.IGNORECASE)
+                    rep_tag = f"#{int(rep_m.group(1)):02d}" if rep_m else rep_fname
+                    min_sim = cl.get("min_similarity")
 
-                            other_tags = []
-                            for m in members:
-                                mf = str(m.get("filename") if isinstance(m, dict) else Path(str(m)).name)
-                                if mf == rep_fname:
-                                    continue
-                                mm = re.search(r"_crop_(\d+)", mf, re.IGNORECASE)
-                                other_tags.append(f"#{int(mm.group(1)):02d}" if mm else mf)
+                    other_tags = []
+                    for m in members:
+                        mf = str(m.get("filename") if isinstance(m, dict) else Path(str(m)).name)
+                        if mf == rep_fname:
+                            continue
+                        mm = re.search(r"_crop_(\d+)", mf, re.IGNORECASE)
+                        other_tags.append(f"#{int(mm.group(1)):02d}" if mm else mf)
 
-                            if other_tags:
-                                sim_txt = f" · 相似度 ≥ {min_sim}" if min_sim is not None else ""
-                                header = f"**代表图 `{rep_tag}`（共 {len(members)} 件）** ← 合并自 `{'`、`'.join(other_tags)}`{sim_txt}"
-                            else:
-                                header = f"**独立单品 `{rep_tag}`（1 件）** · 未与其他框合并"
+                    if other_tags:
+                        sim_txt = f" · 相似度 ≥ {min_sim}" if min_sim is not None else ""
+                        header = f"**代表图 `{rep_tag}`（共 {len(members)} 件）** ← 合并自 `{'`、`'.join(other_tags)}`{sim_txt}"
+                    else:
+                        header = f"**独立单品 `{rep_tag}`（1 件）** · 未与其他框合并"
 
-                            st.markdown(header)
-                            thumb_cols = st.columns(min(6, max(3, len(members))))
-                            for idx_m, m in enumerate(members):
-                                mf = str(m.get("filename") if isinstance(m, dict) else Path(str(m)).name)
-                                mp = Path(m["path"]) if isinstance(m, dict) and m.get("path") else (crop_dir / mf)
-                                if not mp.is_file():
-                                    mp = crop_dir / mf
-                                mm = re.search(r"_crop_(\d+)", mf, re.IGNORECASE)
-                                m_tag = f"#{int(mm.group(1)):02d}" if mm else mf
-                                c_box = thumb_cols[idx_m % len(thumb_cols)]
-                                if mp.is_file():
-                                    img_data = load_img_fn(str(mp), max_dim=360)
-                                    if img_data:
-                                        c_box.image(img_data, width="stretch")
-                                c_box.caption(f"⭐ {m_tag}（保留）" if mf == rep_fname else f"↳ {m_tag} → {rep_tag}")
-                            st.divider()
+                    st.markdown(header)
+                    thumb_cols = st.columns(min(6, max(3, len(members))))
+                    for idx_m, m in enumerate(members):
+                        mf = str(m.get("filename") if isinstance(m, dict) else Path(str(m)).name)
+                        mp = Path(m["path"]) if isinstance(m, dict) and m.get("path") else (crop_dir / mf)
+                        if not mp.is_file():
+                            mp = crop_dir / mf
+                        mm = re.search(r"_crop_(\d+)", mf, re.IGNORECASE)
+                        m_tag = f"#{int(mm.group(1)):02d}" if mm else mf
+                        c_box = thumb_cols[idx_m % len(thumb_cols)]
+                        if mp.is_file():
+                            img_data = load_img_fn(str(mp), max_dim=360)
+                            if img_data:
+                                c_box.image(img_data, width="stretch")
+                        c_box.caption(f"⭐ {m_tag}（保留）" if mf == rep_fname else f"↳ {m_tag} → {rep_tag}")
+                    st.divider()
 
 
 # ---------------------------------------------------------------------------

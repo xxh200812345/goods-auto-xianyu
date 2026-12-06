@@ -1048,8 +1048,9 @@ def _render_review_desk(
         ids_p = " / ".join(f"#{x['id']}" for x in items_b[:6]) + (f" …等{len(items_b)}项" if len(items_b) > 6 else "")
         return f"📦 {b}{tag} ｜ 含 {len(items_b)} 项（{ids_p}）"
 
-    sel_rev_batch = st.selectbox(
-        "选择要审核的批次（按最新倒序，仅渲染所选批次以保持流畅）",
+    bc, pc = st.columns([2.4, 1.0])
+    sel_rev_batch = bc.selectbox(
+        "选择要审核的批次（按最新倒序）",
         batch_keys,
         index=0,
         format_func=_fmt_rev_batch,
@@ -1061,7 +1062,21 @@ def _render_review_desk(
     else:
         b_items.sort(key=lambda x: int(x["id"]))
 
-    for item in b_items:
+    page_size = 5
+    total_pages = max(1, (len(b_items) + page_size - 1) // page_size)
+    cur_page = int(
+        pc.number_input(
+            f"页码（共 {total_pages} 页 · 每页 {page_size} 项）",
+            min_value=1,
+            max_value=total_pages,
+            value=1,
+            step=1,
+            key=f"tab3_page_{sel_rev_batch}",
+        )
+    )
+    page_items = b_items[(cur_page - 1) * page_size : cur_page * page_size]
+
+    for item in page_items:
         children = models.list_children(conn, item["id"])
         if children:
             _render_group_card(conn, item, children, tier_filter=tier_filter, svg_style=svg_style)
