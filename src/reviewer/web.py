@@ -150,6 +150,7 @@ def _render_svg_annotated_photo(
     main_bg: str = "#0f172a",
     main_fg: str = "#ffe600",
     font_scale: float = 1.0,
+    stroke_scale: float = 1.0,
 ) -> str | None:
     """用外部 HTML 标题栏 + 无损 SVG 矢量叠层渲染切图框标与去重去向，绝不遮挡原图内容。"""
     try:
@@ -174,8 +175,8 @@ def _render_svg_annotated_photo(
         for dt in t_info.get("dropped_tags") or []:
             merged_to[str(dt)] = rep_tag
 
-    stroke_w = max(5, int(round(min(w, h) / 200)))
-    font_sz = max(28, int(round(min(w, h) / 22 * max(0.75, min(1.6, font_scale)))))
+    stroke_w = max(3, int(round(min(w, h) / 200 * max(0.5, min(2.0, stroke_scale)))))
+    font_sz = max(24, int(round(min(w, h) / 22 * max(0.6, min(2.0, font_scale)))))
     svg_elems: list[str] = []
 
     for b in boxes:
@@ -459,12 +460,13 @@ def _render_group_card(
     children: list[dict[str, Any]],
     *,
     tier_filter: str = "all",
-    tag_style: dict[str, Any] | None = None,
+    svg_style: dict[str, Any] | None = None,
 ) -> None:
-    style = tag_style or {"font_px": 15, "main_bg": "#0f172a", "main_fg": "#ffe600"}
-    font_px = int(style["font_px"])
-    main_bg = str(style["main_bg"])
-    main_fg = str(style["main_fg"])
+    s_cfg = svg_style or {"font_scale": 1.0, "stroke_scale": 1.0, "main_bg": "#0f172a", "main_fg": "#ffe600"}
+    # 网页卡片内文字徽章保持固定清爽规范，侧边栏样式仅控制原图 SVG 叠层
+    font_px = 14
+    main_bg = "#0f172a"
+    main_fg = "#ffe600"
     gid = group["id"]
     total_pieces = sum(max(1, int(c.get("quantity") or 1)) for c in children)
     child_sum = round(
@@ -494,9 +496,10 @@ def _render_group_card(
                     img_paths[0],
                     boxes_path,
                     dedup_trace,
-                    main_bg=main_bg,
-                    main_fg=main_fg,
-                    font_scale=font_px / 15.0,
+                    main_bg=str(s_cfg["main_bg"]),
+                    main_fg=str(s_cfg["main_fg"]),
+                    font_scale=float(s_cfg["font_scale"]),
+                    stroke_scale=float(s_cfg["stroke_scale"]),
                 )
                 if svg_html:
                     st.markdown(svg_html, unsafe_allow_html=True)
@@ -671,11 +674,17 @@ def main() -> None:
         status_filter = st.selectbox("筛选顶层状态", ["pending_review", "all", "approved", "identified", "skipped"])
         tier_filter = st.selectbox("按置信度筛选", ["all", "low", "medium", "high"], format_func=lambda k: {"all": "全部置信度", "low": "🔴 仅看低置信 (<55%)", "medium": "🟡 仅看中置信 (55~79%)", "high": "🟢 仅看高置信 (≥80%)"}[k])
         low_first = st.checkbox("低置信度优先置顶", value=True)
-        with st.expander("🎨 标记字号与配色", expanded=False):
-            tag_font_px = st.slider("标记字号 (px)", min_value=12, max_value=22, value=15, step=1)
-            tag_main_bg = st.color_picker("框号标签底色", value="#0f172a")
-            tag_main_fg = st.color_picker("框号标签字色", value="#ffe600")
-        tag_style = {"font_px": tag_font_px, "main_bg": tag_main_bg, "main_fg": tag_main_fg}
+        with st.expander("🎨 原图 SVG 框标样式", expanded=False):
+            svg_font_scale = st.slider("原图编号字号倍率", min_value=0.7, max_value=1.8, value=1.0, step=0.1)
+            svg_stroke_scale = st.slider("原图框线粗细倍率", min_value=0.6, max_value=1.8, value=1.0, step=0.1)
+            svg_main_bg = st.color_picker("原图标签底色", value="#0f172a")
+            svg_main_fg = st.color_picker("原图标签字色", value="#ffe600")
+        svg_style = {
+            "font_scale": svg_font_scale,
+            "stroke_scale": svg_stroke_scale,
+            "main_bg": svg_main_bg,
+            "main_fg": svg_main_fg,
+        }
 
     conn = models.connect(db_path)
     try:
@@ -760,7 +769,7 @@ def main() -> None:
         for item in top_items:
             children = models.list_children(conn, item["id"])
             if children:
-                _render_group_card(conn, item, children, tier_filter=tier_filter, tag_style=tag_style)
+                _render_group_card(conn, item, children, tier_filter=tier_filter, svg_style=svg_style)
             else:
                 _render_single_card(conn, item)
     finally:
