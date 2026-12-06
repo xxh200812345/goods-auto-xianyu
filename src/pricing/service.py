@@ -152,11 +152,17 @@ class PriceService:
                     listings=img_listings,
                     errors=summary.errors,
                 )
-        price_fields = {
+        price_fields: dict[str, Any] = {
             "ref_price_min": summary.ref_price_min,
             "ref_price_max": summary.ref_price_max,
             "suggested_price": summary.suggested_price,
         }
+        from src.identifier.confidence import compute_item_confidence
+
+        conf_score, conf_tier, conf_notes = compute_item_confidence({**item, **price_fields})
+        price_fields["confidence"] = conf_score
+        price_fields["confidence_tier"] = conf_tier
+        price_fields["confidence_notes"] = conf_notes
         if item["status"] == "identified":
             models.transition(conn, item_id, "pending_review", **price_fields)
         else:

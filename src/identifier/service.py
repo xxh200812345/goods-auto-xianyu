@@ -271,6 +271,12 @@ class IdentifierService:
             "sell_mode": sell_mode,
             **copy_fields,
         }
+        from src.identifier.confidence import compute_item_confidence
+
+        conf_score, conf_tier, conf_notes = compute_item_confidence({**item, **update_fields})
+        update_fields["confidence"] = conf_score
+        update_fields["confidence_tier"] = conf_tier
+        update_fields["confidence_notes"] = conf_notes
 
         if item["status"] == "raw":
             models.transition(conn, item_id, "identified", **update_fields)

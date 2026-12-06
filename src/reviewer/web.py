@@ -14,7 +14,43 @@ from typing import Any
 import streamlit as st
 
 from src import models
+from src.identifier.confidence import compute_item_confidence
 from src.reviewer.exporter import export_approved_pack
+
+ACCURACY_LABELS: dict[str, str] = {
+    "unchecked": "未核对",
+    "correct": "准确 ✓",
+    "edited": "已修正 ✎",
+    "wrong": "误识别 ✗",
+}
+ACCURACY_KEYS = list(ACCURACY_LABELS.keys())
+
+
+def _format_conf_badge(item: dict[str, Any]) -> str:
+    conf = item.get("confidence")
+    tier = str(item.get("confidence_tier") or "")
+    notes = str(item.get("confidence_notes") or "").strip()
+    if conf is None:
+        return "⚪ 置信度待算"
+    pct = int(round(float(conf) * 100))
+    icon = {"high": "🟢", "medium": "🟡", "low": "🔴"}.get(tier, "⚪")
+    return f"{icon} 置信度 {pct}%" + (f"（{notes}）" if notes else "")
+
+
+def _backfill_missing_confidence(conn, items: list[dict[str, Any]]) -> None:
+    for it in items:
+        if it.get("confidence") is None and it.get("status") != "raw":
+            score, tier, notes = compute_item_confidence(it)
+            models.update_item(
+                conn,
+                it["id"],
+                confidence=score,
+                confidence_tier=tier,
+                confidence_notes=notes,
+            )
+            it["confidence"] = score
+            it["confidence_tier"] = tier
+            it["confidence_notes"] = notes
 
 
 def _load_image_bytes(path_str: str) -> bytes | None:
@@ -79,6 +115,7 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                 if data:
                     st.image(data, use_container_width=True)
             st.caption(f"#{iid} | 状态: `{item['status']}` | JAN: `{item.get('jan_code') or '-'}`")
+            st.caption(_format_conf_badge(item))
 
         with c_info:
             r1, r2, r3, r4 = st.columns(4)
@@ -100,11 +137,27 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
 
             default_price = float(item.get("final_price") or item.get("suggested_price") or 0.0)
             default_qty = max(1, int(item.get("quantity") or 1))
-            q_col, p_col, b1, b2 = st.columns([0.8, 1.2, 1, 1])
+            cur_acc = str(item.get("accuracy_check") or "unchecked")
+            if cur_acc not in ACCURACY_KEYS:
+                cur_acc = "unchecked"
+            q_col, p_col, acc_col, b1, b2 = st.columns([0.65, 1.0, 1.0, 0.9, 0.7])
             qty_val = int(q_col.number_input("数量", min_value=1, step=1, value=default_qty, key=f"qty_{iid}"))
             final_price = p_col.number_input("最终单价 (RMB)", min_value=0.0, step=1.0, value=default_price, key=f"price_{iid}")
+            acc_val = acc_col.selectbox(
+                "准确度打卡",
+                ACCURACY_KEYS,
+                index=ACCURACY_KEYS.index(cur_acc),
+                format_func=lambda k: ACCURACY_LABELS[k],
+                key=f"acc_{iid}",
+            )
 
             if b1.button("批准上架", key=f"approve_{iid}", type="primary", use_container_width=True):
+                edited = (
+                    ip_val != (item.get("ip_name") or "")
+                    or char_val != (item.get("character_name") or "")
+                    or cat_val != (item.get("category") or "")
+                )
+                final_acc = acc_val if acc_val != "unchecked" else ("edited" if edited else "correct")
                 fields = {
                     "ip_name": ip_val,
                     "series_name": series_val,
@@ -114,6 +167,7 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                     "title": title_val[:30],
                     "description": desc_val,
                     "final_price": final_price,
+                    "accuracy_check": final_acc,
                     "sell_mode": "single",
                 }
                 if item["status"] == "pending_review":
@@ -175,10 +229,13 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
         child_edits: dict[int, dict[str, Any]] = {}
 
         with st.expander(f"查看 / 勾选子单品明细（{len(children)} 款 / 共 {total_pieces} 件）", expanded=True):
-            for ch in children:
+            # 低置信子单品优先排在前面，便于人工先核对最容易出错的项
+            sorted_children = sorted(children, key=lambda c: float(c.get("confidence") if c.get("confidence") is not None else 0.5))
+            for ch in sorted_children:
                 cid = ch["id"]
-                cc1, cc2, cc3, cc4, cc5, cc6 = st.columns([0.5, 0.8, 1.3, 1.8, 0.75, 1.0])
-                checked = cc1.checkbox(f"#{cid}", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
+                st.caption(f"#{cid} · {_format_conf_badge(ch)}")
+                cc1, cc2, cc3, cc4, cc5, cc6, cc7 = st.columns([0.45, 0.75, 1.2, 1.65, 0.65, 0.9, 0.95])
+                checked = cc1.checkbox("选", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
                 c_imgs = ch.get("image_paths") or []
                 if c_imgs:
                     c_bytes = _load_image_bytes(c_imgs[0])
@@ -191,14 +248,26 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
                 )
                 c_default_p = float(ch.get("final_price") or ch.get("suggested_price") or 0.0)
                 c_price = cc6.number_input("单价", min_value=0.0, step=1.0, value=c_default_p, key=f"c_price_{cid}")
+                c_cur_acc = str(ch.get("accuracy_check") or "unchecked")
+                if c_cur_acc not in ACCURACY_KEYS:
+                    c_cur_acc = "unchecked"
+                c_acc = cc7.selectbox(
+                    "准确度",
+                    ACCURACY_KEYS,
+                    index=ACCURACY_KEYS.index(c_cur_acc),
+                    format_func=lambda k: ACCURACY_LABELS[k],
+                    key=f"c_acc_{cid}",
+                )
                 if checked:
                     selected_ids.append(cid)
                     child_prices[cid] = c_price
+                c_edited = c_char != (ch.get("character_name") or "") or c_title != (ch.get("title") or "")
                 child_edits[cid] = {
                     "character_name": c_char,
                     "title": c_title[:30],
                     "series_name": g_series,
                     "quantity": c_qty,
+                    "accuracy_check": c_acc if c_acc != "unchecked" else ("edited" if c_edited else "correct"),
                 }
                 _render_evidence_block(ch, compact=True)
 
@@ -236,27 +305,87 @@ def main() -> None:
     with st.sidebar:
         db_path = st.text_input("SQLite 数据库路径", value=default_db)
         status_filter = st.selectbox("筛选顶层状态", ["pending_review", "all", "approved", "identified", "skipped"])
+        tier_filter = st.selectbox("按置信度筛选", ["all", "low", "medium", "high"], format_func=lambda k: {"all": "全部置信度", "low": "🔴 仅看低置信 (<55%)", "medium": "🟡 仅看中置信 (55~79%)", "high": "🟢 仅看高置信 (≥80%)"}[k])
+        low_first = st.checkbox("低置信度优先置顶", value=True)
 
     conn = models.connect(db_path)
     try:
         all_items = models.list_items(conn)
+        _backfill_missing_confidence(conn, all_items)
+
         pending_cnt = sum(1 for x in all_items if x["status"] == "pending_review")
         approved_cnt = sum(1 for x in all_items if x["status"] == "approved")
         skipped_cnt = sum(1 for x in all_items if x["status"] == "skipped")
 
+        high_cnt = sum(1 for x in all_items if x.get("confidence_tier") == "high")
+        med_cnt = sum(1 for x in all_items if x.get("confidence_tier") == "medium")
+        low_cnt = sum(1 for x in all_items if x.get("confidence_tier") == "low")
+
+        checked_items = [x for x in all_items if x.get("accuracy_check") in ("correct", "edited", "wrong")]
+        correct_cnt = sum(1 for x in checked_items if x.get("accuracy_check") == "correct")
+        acc_rate = f"{round(correct_cnt / len(checked_items) * 100, 1)}%" if checked_items else "待核对"
+
+        high_pending_singles = [
+            x for x in all_items
+            if x["status"] == "pending_review"
+            and x.get("confidence_tier") == "high"
+            and x.get("item_type") in ("single", "set_child")
+        ]
+
         with st.sidebar:
             st.divider()
-            st.metric("待审核 (pending_review)", pending_cnt)
-            st.metric("已批准 (approved)", approved_cnt)
-            st.metric("已跳过 (skipped)", skipped_cnt)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("待审", pending_cnt)
+            c2.metric("已批", approved_cnt)
+            c3.metric("跳过", skipped_cnt)
+            st.caption(f"置信分布：🟢 {high_cnt} | 🟡 {med_cnt} | 🔴 {low_cnt}")
+            st.metric("人工复核准确率", acc_rate, help=f"已核对 {len(checked_items)} 条，其中直接准确 {correct_cnt} 条")
             st.divider()
-            if st.button("一键导出已批准上架包", type="primary", use_container_width=True, disabled=(approved_cnt == 0)):
+            if st.button(
+                f"一键批准全部高置信单品 ({len(high_pending_singles)})",
+                use_container_width=True,
+                disabled=(len(high_pending_singles) == 0),
+            ):
+                for x in high_pending_singles:
+                    fp = x.get("final_price") if x.get("final_price") is not None else x.get("suggested_price")
+                    models.transition(
+                        conn,
+                        x["id"],
+                        "approved",
+                        final_price=fp,
+                        accuracy_check="correct" if (x.get("accuracy_check") or "unchecked") == "unchecked" else x["accuracy_check"],
+                    )
+                st.success(f"已批量批准 {len(high_pending_singles)} 件高置信单品")
+                st.rerun()
+
+            if st.button("导出细节报告 + 自动化包", type="primary", use_container_width=True, disabled=(approved_cnt == 0)):
                 res = export_approved_pack(conn)
-                st.success(f"已导出 {res['count']} 件商品至：\n`{res['output_dir']}`")
+                st.success(
+                    f"已导出 {res['count']} 款商品：\n"
+                    f"- 报告：`{res['report_html_path']}`\n"
+                    f"- 自动化文件：`{res['automation_json_path']}`"
+                )
 
         top_items = models.list_top_level_items(conn, None if status_filter == "all" else status_filter)
+        if tier_filter != "all":
+            filtered_tops: list[dict[str, Any]] = []
+            for it in top_items:
+                ch_list = models.list_children(conn, it["id"])
+                if it.get("confidence_tier") == tier_filter or any(c.get("confidence_tier") == tier_filter for c in ch_list):
+                    filtered_tops.append(it)
+            top_items = filtered_tops
+
+        if low_first:
+            def _min_conf(it: dict[str, Any]) -> float:
+                chs = models.list_children(conn, it["id"])
+                vals = [float(it.get("confidence") if it.get("confidence") is not None else 0.5)]
+                vals.extend(float(c.get("confidence") if c.get("confidence") is not None else 0.5) for c in chs)
+                return min(vals)
+
+            top_items.sort(key=_min_conf)
+
         if not top_items:
-            st.info(f"当前筛选（{status_filter}）下暂无顶层商品。")
+            st.info(f"当前筛选（{status_filter} / {tier_filter}）下暂无顶层商品。")
             return
 
         for item in top_items:

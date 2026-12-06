@@ -387,3 +387,47 @@ def test_group_split_dedup_records_quantity_and_exports(tmp_path: Path):
     assert pack["count"] == 2
     md_text = Path(pack["md_path"]).read_text(encoding="utf-8")
     assert "×2" in md_text
+    assert Path(pack["report_html_path"]).exists()
+    assert Path(pack["automation_json_path"]).exists()
+    auto = json.loads(Path(pack["automation_json_path"]).read_text(encoding="utf-8"))
+    assert auto["schema_version"] == "1.0"
+    assert auto["summary"]["total_skus"] == 2
+    assert auto["summary"]["total_pieces"] == 3
+    assert all("confidence" in it and "quad" in it for it in auto["items"])
+
+
+def test_confidence_scoring_tiers():
+    from src.identifier.confidence import compute_item_confidence
+
+    high_item = {
+        "ip_name": "学园偶像大师 学園アイドルマスター",
+        "character_name": "花海佑芽",
+        "category": "挂件",
+        "series_name": "ローソン",
+        "suggested_price": 45.0,
+        "ref_price_min": 35.0,
+        "ref_price_max": 58.0,
+        "raw_candidates": [
+            {
+                "source": "char_gallery",
+                "matches": [
+                    {"canonical_jp": "花海佑芽", "canonical_cn": "花海佑芽", "distance": 0.11, "similarity": 0.89},
+                    {"canonical_jp": "花海咲季", "canonical_cn": "花海咲季", "distance": 0.18, "similarity": 0.82},
+                ],
+            },
+            {"source": "mercari_image_search", "title": "学マス ローソン 花海佑芽 キーホルダー", "link": "https://jp.mercari.com/item/m1"},
+        ],
+    }
+    s_hi, t_hi, _ = compute_item_confidence(high_item)
+    assert t_hi == "high" and s_hi >= 0.90
+
+    low_item = {
+        "ip_name": "",
+        "character_name": "",
+        "category": "周边",
+        "series_name": "",
+        "suggested_price": None,
+        "raw_candidates": [],
+    }
+    s_lo, t_lo, _ = compute_item_confidence(low_item)
+    assert t_lo == "low" and s_lo < 0.30

@@ -41,6 +41,7 @@ UPDATABLE_FIELDS = {
     "series_name", "character_name", "category", "parent_id", "item_type",
     "sell_mode", "quantity", "condition", "title", "description",
     "ref_price_min", "ref_price_max", "suggested_price", "final_price",
+    "confidence", "confidence_tier", "confidence_notes", "accuracy_check",
     "xianyu_item_url", "error_msg",
 }
 
@@ -66,6 +67,10 @@ CREATE TABLE IF NOT EXISTS items (
     ref_price_max REAL,
     suggested_price REAL,
     final_price REAL,
+    confidence REAL,
+    confidence_tier TEXT,
+    confidence_notes TEXT,
+    accuracy_check TEXT NOT NULL DEFAULT 'unchecked',
     status TEXT NOT NULL DEFAULT 'raw' CHECK (status IN (
         'raw','identified','pending_review','approved',
         'skipped','drafted','published','failed')),
@@ -96,6 +101,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("item_type", "TEXT NOT NULL DEFAULT 'single'"),
     ("sell_mode", "TEXT NOT NULL DEFAULT 'undecided'"),
     ("quantity", "INTEGER NOT NULL DEFAULT 1"),
+    ("confidence", "REAL"),
+    ("confidence_tier", "TEXT"),
+    ("confidence_notes", "TEXT"),
+    ("accuracy_check", "TEXT NOT NULL DEFAULT 'unchecked'"),
 )
 
 
