@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import io
+import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +109,76 @@ def _find_debug_overlay_path(group: dict[str, Any], children: list[dict[str, Any
         if cand.is_file():
             return cand
     return None
+
+
+_CROP_NUM_RE = re.compile(r"_crop_(\d+)", re.IGNORECASE)
+
+
+def _crop_tag(filename: str) -> str:
+    m = _CROP_NUM_RE.search(filename)
+    return f"#{int(m.group(1)):02d}" if m else Path(filename).stem
+
+
+def _load_group_dedup_trace(group: dict[str, Any], children: list[dict[str, Any]]) -> dict[str, Any]:
+    """读取该合照的 _dedup/dedup_manifest.json，还原每个切图编号(#01~#N)的去向：哪些进了检测、哪些被合并。"""
+    cand_manifests: list[Path] = []
+    for ch in children:
+        c_imgs = ch.get("image_paths") or []
+        if c_imgs:
+            cp = Path(c_imgs[0]).parent
+            if cp.name == "representatives":
+                cand_manifests.append(cp.parent / "dedup_manifest.json")
+            cand_manifests.append(cp / "_dedup" / "dedup_manifest.json")
+            break
+    batch_id = str(group.get("batch_id") or "").strip()
+    if batch_id:
+        cand_manifests.append(Path("data") / "cropped" / batch_id / f"item_{group['id']}" / "_dedup" / "dedup_manifest.json")
+
+    manifest_path = next((p for p in cand_manifests if p.is_file()), None)
+    if manifest_path is None:
+        return {}
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+    clusters = data.get("clusters") or []
+    by_rep_name: dict[str, dict[str, Any]] = {}
+    entered_tags: list[str] = []
+    merged_map: list[str] = []
+    all_tags: list[str] = []
+
+    for cl in clusters:
+        rep_fname = str(cl.get("representative_filename") or Path(str(cl.get("representative") or "")).name)
+        rep_tag = _crop_tag(rep_fname)
+        entered_tags.append(rep_tag)
+        members = cl.get("members") or []
+        m_tags: list[str] = []
+        for m in members:
+            mf = m.get("filename") if isinstance(m, dict) else Path(str(m)).name
+            if mf:
+                t = _crop_tag(str(mf))
+                m_tags.append(t)
+                all_tags.append(t)
+        m_tags = sorted(set(m_tags))
+        dropped = [t for t in m_tags if t != rep_tag]
+        if dropped:
+            merged_map.append(f"{', '.join(dropped)} → {rep_tag}")
+        by_rep_name[rep_fname] = {
+            "rep_tag": rep_tag,
+            "member_tags": m_tags,
+            "dropped_tags": dropped,
+            "min_sim": cl.get("min_similarity"),
+        }
+
+    return {
+        "total_crops": int(data.get("total_crops") or len(set(all_tags))),
+        "all_tags": sorted(set(all_tags)),
+        "entered_tags": sorted(set(entered_tags)),
+        "merged_map": merged_map,
+        "by_rep_name": by_rep_name,
+    }
 
 
 def _render_evidence_block(item: dict[str, Any], *, compact: bool = False) -> None:
@@ -259,6 +331,7 @@ def _render_group_card(
         with c_img:
             img_paths = group.get("image_paths") or []
             debug_path = _find_debug_overlay_path(group, children)
+            dedup_trace = _load_group_dedup_trace(group, children)
             show_boxes = False
             if debug_path is not None:
                 show_boxes = st.checkbox("显示切图框标（排查漏切）", value=True, key=f"dbg_{gid}")
@@ -268,7 +341,15 @@ def _render_group_card(
                 if data:
                     st.image(data, use_container_width=True)
             st.caption(f"状态: `{group['status']}` | 当前决策: `{group.get('sell_mode')}`")
-            if debug_path is not None and show_boxes:
+            if dedup_trace:
+                entered_str = " ".join(dedup_trace["entered_tags"])
+                merged_str = "；".join(dedup_trace["merged_map"]) if dedup_trace["merged_map"] else "无（全部独立）"
+                st.info(
+                    f"**切图追踪（共切出 {dedup_trace['total_crops']} 框）**\n\n"
+                    f"- 进入检测：`{entered_str}`\n"
+                    f"- 去重合并：`{merged_str}`"
+                )
+            elif debug_path is not None and show_boxes:
                 st.caption("绿框为已自动切出区域，若桌面有未框中物品即为漏切")
 
         with c_meta:
@@ -307,10 +388,24 @@ def _render_group_card(
                 st.caption("该组合下暂无符合当前置信度筛选条件的子单品。")
             for ch in visible_children:
                 cid = ch["id"]
-                st.caption(f"#{cid} · {_format_conf_badge(ch)}")
+                c_imgs = ch.get("image_paths") or []
+                crop_label = ""
+                if c_imgs:
+                    fname = Path(c_imgs[0]).name
+                    t_info = (dedup_trace.get("by_rep_name") or {}).get(fname)
+                    if t_info:
+                        if t_info["dropped_tags"]:
+                            crop_label = (
+                                f" · 原图框 `{t_info['rep_tag']}`"
+                                f"（合并了 `{' '.join(t_info['dropped_tags'])}`，最低相似度 {t_info['min_sim']}）"
+                            )
+                        else:
+                            crop_label = f" · 原图框 `{t_info['rep_tag']}`（独立未合并）"
+                    else:
+                        crop_label = f" · 原图框 `{_crop_tag(fname)}`"
+                st.caption(f"子项 #{cid}{crop_label} · {_format_conf_badge(ch)}")
                 cc1, cc2, cc3, cc4, cc5, cc6, cc7 = st.columns([0.45, 0.75, 1.2, 1.65, 0.65, 0.9, 0.95])
                 checked = cc1.checkbox("选", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
-                c_imgs = ch.get("image_paths") or []
                 if c_imgs:
                     c_bytes = _load_image_bytes(c_imgs[0])
                     if c_bytes:
