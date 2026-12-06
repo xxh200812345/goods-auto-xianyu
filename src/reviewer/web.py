@@ -186,7 +186,13 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                 st.rerun()
 
 
-def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any]]) -> None:
+def _render_group_card(
+    conn,
+    group: dict[str, Any],
+    children: list[dict[str, Any]],
+    *,
+    tier_filter: str = "all",
+) -> None:
     gid = group["id"]
     total_pieces = sum(max(1, int(c.get("quantity") or 1)) for c in children)
     child_sum = round(
@@ -228,10 +234,22 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
         child_prices: dict[int, float] = {}
         child_edits: dict[int, dict[str, Any]] = {}
 
-        with st.expander(f"查看 / 勾选子单品明细（{len(children)} 款 / 共 {total_pieces} 件）", expanded=True):
-            # 低置信子单品优先排在前面，便于人工先核对最容易出错的项
-            sorted_children = sorted(children, key=lambda c: float(c.get("confidence") if c.get("confidence") is not None else 0.5))
-            for ch in sorted_children:
+        # 低置信子单品优先排在前面，并严格按侧边栏置信度筛选显示子单品
+        sorted_children = sorted(children, key=lambda c: float(c.get("confidence") if c.get("confidence") is not None else 0.5))
+        visible_children = (
+            [c for c in sorted_children if c.get("confidence_tier") == tier_filter]
+            if tier_filter != "all"
+            else sorted_children
+        )
+        exp_label = (
+            f"查看 / 勾选子单品明细（当前筛选 {len(visible_children)} / 共 {len(children)} 款 · {total_pieces} 件）"
+            if tier_filter != "all"
+            else f"查看 / 勾选子单品明细（{len(children)} 款 / 共 {total_pieces} 件）"
+        )
+        with st.expander(exp_label, expanded=True):
+            if not visible_children:
+                st.caption("该组合下暂无符合当前置信度筛选条件的子单品。")
+            for ch in visible_children:
                 cid = ch["id"]
                 st.caption(f"#{cid} · {_format_conf_badge(ch)}")
                 cc1, cc2, cc3, cc4, cc5, cc6, cc7 = st.columns([0.45, 0.75, 1.2, 1.65, 0.65, 0.9, 0.95])
@@ -391,7 +409,7 @@ def main() -> None:
         for item in top_items:
             children = models.list_children(conn, item["id"])
             if children:
-                _render_group_card(conn, item, children)
+                _render_group_card(conn, item, children, tier_filter=tier_filter)
             else:
                 _render_single_card(conn, item)
     finally:
