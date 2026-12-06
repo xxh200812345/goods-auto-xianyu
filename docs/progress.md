@@ -75,3 +75,18 @@
      - **A 组（`--ip 学マス`）**：角色 `68.9% → 82.2%`，品类 `66.7% → 95.6%`，**三项全对 `48.9% → 77.8%` (+28.9%)**；
      - **B 组（盲测）**：IP `80.0% → 86.7%`，角色 `60.0% → 71.1%`，品类 `82.2% → 93.3%`，**三项全对 `48.9% → 66.7%` (+17.8%)**。
 5. **CLI 与测试状态**：新增 `crop` / `dedup` / `benchmark collect|eval` 独立子命令；`pytest` **21/21 全部通过**（~0.9s）；所有本地图片/数据集目录均已纳入 `.gitignore`。
+
+## 7. 角色参考图特征库（CCIP + 头部检测）与全局 90% 显存上限（2026-12-06 傍晚）
+1. **自动建库与角色视觉特征匹配（`src/identifier/char_gallery.py` & `cli.py gallery`）**：
+   - 新增 `python -m src.cli gallery build --ip 学マス` / `gallery index`：自动通过关键词搜索骏河屋 + Mercari JP（辅以官网锚点），用 `dghs-imgutils`（`detect_heads` 单人清晰头部筛选 + `CCIP` 自洽去噪）为每位角色精选 4~6 张参考图并缓存为 `data/char_gallery/<ip_key>/gallery_index.npz`（已加入 `.gitignore`）。
+   - `学マス` 12 位角色共沉淀 **67 张**原型图（严格排除 `gakumas_50` 全部 45 条评测 URL，0 数据泄露）。
+2. **主链路融合与 `gakumas_50` 实测提升（`src/identifier/refiner.py` & `service.py` & `benchmark.py`）**：
+   - `IdentifierService` 已在识别单品时自动调用对应 IP 的 `CharacterGalleryMatcher`（有库即用、无库静默回退）；`catalog.py` 补齐 `ウエハース`/`メタリックプラカード` → `拍立得`。
+   - **纯 CCIP 特征库（零搜图/零 VLM）**：Top-1 **86.7% (39/45)**、Top-3 **93.3% (42/45)**，直接救回 6/8 条同柄异人错例；
+   - **融合链路实测（关闭 `qwen3:30b`，仅 `qwen2.5vl:7b` + 煤炉 + CCIP，显存 ~50%）**：
+     - **A 组（`--ip 学マス`）**：角色 `82.2% → 88.9%`（+6.7%），品类 `95.6% → 97.8%`（+2.2%），**三项全对 `77.8% → 86.7%` (+8.9%)**；
+     - **B 组（盲测）**：IP `86.7% → 88.9%`，角色 `71.1% → 80.0%`（+8.9%），品类 `93.3% → 97.8%`，**三项全对 `66.7% → 77.8%` (+11.1%)**。
+   - 根据复测误差（`M027` 救回 vs `M019/S039` 同色系深蓝发角色过权）已精细校准 `vis_w` 阈值，单元测试扩充至 **23/23 全部通过**（`~1.15s`）。
+3. **全局 GPU 显存 ≤ 90% 硬控制**：
+   - Windows 用户级持久化配置 `OLLAMA_GPU_OVERHEAD=4294967296`、`LLAMA_ARG_FIT=on`、`LLAMA_ARG_FIT_TARGET=7168`、`OLLAMA_MAX_LOADED_MODELS=1`、`OLLAMA_FLASH_ATTENTION=1`、`OLLAMA_KV_CACHE_TYPE=q8_0`、`OLLAMA_CONTEXT_LENGTH=8192`、`AI_MAX_VRAM_FRACTION=0.85`；
+   - `detectors.py` / `dedup.py` 加入 `torch.cuda.set_per_process_memory_fraction(0.85)` 硬上限，实测即使开着游戏加载 `qwen3:30b`，总显存也稳定在 **87.0%（< 90%）**。

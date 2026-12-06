@@ -13,6 +13,7 @@ from rich.table import Table
 
 from src import models
 from src.identifier.benchmark import collect_benchmark_dataset, evaluate_benchmark
+from src.identifier.char_gallery import DEFAULT_GALLERY_ROOT, build_character_gallery, rebuild_gallery_index
 from src.identifier.cropper import crop_goods_photo_detailed, generate_debug_gallery
 from src.identifier.dedup import deduplicate_crops, list_dedup_backends
 from src.identifier.detectors import create_detector, list_backends
@@ -67,6 +68,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--no-vision", action="store_true", help="eval 时禁用本地视觉模型")
     p_bm.add_argument("--no-image-search", action="store_true", help="eval 时禁用 Mercari 以图搜图")
     p_bm.add_argument("--no-refiner-llm", action="store_true", help="eval 时禁用 qwen3 精炼（仅词典确定性）")
+
+    # 0.85 gallery（角色参考图特征库采集与索引重建）
+    p_gal = sub.add_parser("gallery", help="自动采集并筛选角色参考图特征库（build）或重建特征索引（index）")
+    p_gal.add_argument("action", choices=("build", "index"), help="build=关键词搜图+AI筛选建库 | index=重算本地目录特征")
+    p_gal.add_argument("--ip", dest="ip_scope", required=True, help="目标 IP 关键词（如 学マス / にじさんじ / シャニマス）")
+    p_gal.add_argument("--root", dest="gallery_root", type=Path, default=DEFAULT_GALLERY_ROOT, help="特征库根目录")
+    p_gal.add_argument("--per-char", type=int, default=6, help="每位角色保留的参考图数量，默认 6")
+    p_gal.add_argument("--exclude-dataset", type=Path, default=None, help="可选：排除评测集 dataset.json 中已出现的 URL")
+    p_gal.add_argument("--no-official", action="store_true", help="跳过官网锚点图，仅从商品网站采集")
 
     # 1. import
     p_imp = sub.add_parser("import", help="导入谷子照片（可选指定 --ip 范围先验与自动切图）")
@@ -141,6 +151,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "benchmark":
         return _handle_benchmark(args, console)
+
+    if args.command == "gallery":
+        return _handle_gallery(args, console)
 
     conn = models.connect(args.db)
     try:
@@ -405,6 +418,34 @@ def _print_status_table(conn, console: Console, status_filter: str | None) -> No
             (it["title"] or "(未识别)")[:35],
         )
     console.print(table)
+
+
+def _handle_gallery(args: argparse.Namespace, console: Console) -> int:
+    if args.action == "build":
+        console.print(
+            f"[cyan]开始为 {args.ip_scope} 自动采集并筛选角色参考图（每人目标 {args.per_char} 张）...[/cyan]"
+        )
+        meta = build_character_gallery(
+            args.ip_scope,
+            gallery_root=args.gallery_root,
+            target_per_char=args.per_char,
+            exclude_dataset_path=args.exclude_dataset,
+            include_official=not args.no_official,
+        )
+        idx = meta.get("index") or {}
+        console.print(
+            f"[green]建库完成！[/green] 角色 {idx.get('total_characters', 0)} 位，"
+            f"原型图 {idx.get('total_prototypes', 0)} 张，耗时 {meta.get('elapsed_sec', 0)}s"
+        )
+        console.print(f"  索引文件: {idx.get('index_path', '-')}")
+        return 0
+
+    stats = rebuild_gallery_index(args.ip_scope, gallery_root=args.gallery_root)
+    console.print(
+        f"[green]索引重建完成！[/green] 角色 {stats['total_characters']} 位，"
+        f"原型图 {stats['total_prototypes']} 张 -> {stats['index_path']}"
+    )
+    return 0
 
 
 if __name__ == "__main__":

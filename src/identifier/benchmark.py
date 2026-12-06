@@ -21,6 +21,7 @@ from src.identifier.catalog import (
     resolve_ip_scope,
     score_candidate_for_ip,
 )
+from src.identifier.char_gallery import CharacterGalleryMatcher
 from src.identifier.preprocess import compress_image_to_base64
 from src.identifier.refiner import OllamaRefiner
 from src.identifier.vision import OllamaVisionIdentifier
@@ -250,6 +251,7 @@ def evaluate_benchmark(
     use_vision: bool = True,
     use_image_search: bool = True,
     use_refiner_llm: bool = True,
+    use_char_gallery: bool = True,
     sleep_sec: float = 0.45,
 ) -> dict[str, Any]:
     """在同一份真实基准集上对比「指定 IP 先验」与「无先验盲测」两组准确率。"""
@@ -266,6 +268,14 @@ def evaluate_benchmark(
     mercari = MercariAdapter() if use_image_search else None
     refiner = OllamaRefiner()
     refiner_llm_ready = use_refiner_llm and refiner.is_available()
+    char_matcher: CharacterGalleryMatcher | None = None
+    if use_char_gallery:
+        try:
+            m = CharacterGalleryMatcher(ip_prior)
+            if m.is_ready:
+                char_matcher = m
+        except Exception:
+            char_matcher = None
 
     # 1. 先对每张图提取一次纯图像信号（本地 VLM 识图 + Mercari 原始以图搜图），
     #    这两步输入完全不依赖 ip_scope，共享缓存既 100% 等价又避免重复占显存/打外部接口。
@@ -284,11 +294,13 @@ def evaluate_benchmark(
                 raw_hits = []
             if sleep_sec > 0:
                 time.sleep(sleep_sec)
+        visual_matches = char_matcher.match_as_dicts(img_path, top_k=3) if char_matcher is not None else []
         cached_signals.append(
             {
                 "sample": s,
                 "vision_info": v_info,
                 "raw_hits": raw_hits,
+                "visual_char_matches": visual_matches,
                 "signal_sec": round(time.perf_counter() - t0, 2),
             }
         )
@@ -300,6 +312,7 @@ def evaluate_benchmark(
         ip_scope=ip_prior,
         use_llm=refiner_llm_ready,
         arm_name=f"ip_prior ({ip_prior})",
+        gallery_ip_key=char_matcher.ip_key if char_matcher else None,
     )
     blind_res = _run_eval_arm(
         cached_signals,
@@ -307,6 +320,7 @@ def evaluate_benchmark(
         ip_scope=None,
         use_llm=refiner_llm_ready,
         arm_name="blind (no IP prior)",
+        gallery_ip_key=char_matcher.ip_key if char_matcher else None,
     )
 
     report = {
@@ -315,6 +329,7 @@ def evaluate_benchmark(
         "vision_model": vision.model if vision else None,
         "refiner_model": refiner.model if refiner_llm_ready else "deterministic-only",
         "image_search_enabled": mercari is not None,
+        "char_gallery_enabled": char_matcher is not None,
         "elapsed_sec": round(time.perf_counter() - t_start, 2),
         "arms": {
             "ip_prior": prior_res,
@@ -337,6 +352,7 @@ def _run_eval_arm(
     ip_scope: str | None,
     use_llm: bool,
     arm_name: str,
+    gallery_ip_key: str | None = None,
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     ip_ok = 0
@@ -358,11 +374,29 @@ def _run_eval_arm(
             reverse=True,
         )
         t0 = time.perf_counter()
+        # 仅当显式指定了匹配 IP，或在盲测模式下先由纯文本线索判定出该 IP 时，才启用该 IP 的角色特征库（防止盲测泄露）
+        vis_matches: list[dict[str, Any]] | None = None
+        if entry.get("visual_char_matches") and gallery_ip_key:
+            if ip_scope:
+                vis_matches = entry["visual_char_matches"]
+            else:
+                prelim = refiner.refine(
+                    ip_scope=None,
+                    parent_context=None,
+                    vision_info=v_info,
+                    image_candidates=hits,
+                    use_llm=False,
+                )
+                prelim_prof = resolve_ip_scope(str(prelim.get("ip_name") or ""))
+                if prelim_prof and prelim_prof.key == gallery_ip_key:
+                    vis_matches = entry["visual_char_matches"]
+
         pred = refiner.refine(
             ip_scope=ip_scope,
             parent_context=None,
             vision_info=v_info,
             image_candidates=hits,
+            visual_char_matches=vis_matches,
             use_llm=use_llm,
         )
         refine_sec = round(time.perf_counter() - t0, 2)

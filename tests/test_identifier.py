@@ -260,3 +260,51 @@ def test_deduplicate_crops_per_photo_and_gallery(tmp_path: Path):
     assert manifest["duplicate_clusters"] == 1
     assert Path(manifest["manifest_path"]).exists()
     assert Path(manifest["gallery_path"]).exists()
+
+
+def test_visual_char_gallery_fusion_override_and_fallback():
+    from src.identifier.catalog import normalize_category
+    from src.identifier.refiner import build_deterministic_refinement
+
+    assert normalize_category("学園アイドルマスター 姫崎莉波 メタリックプラカード ウエハース") == "拍立得"
+
+    # 1. 高置信视觉特征应压过同柄不同角色的煤炉搜图（模拟 M027 花海佑芽 vs 花海咲季）
+    mercari_same_series = [
+        {"title": "花海咲季 スライドミラーキーホルダー ローソン 学園アイドルマスター"},
+        {"title": "学マス ローソン スライドミラーキーホルダー 花海咲季"},
+        {"title": "学園アイドルマスター 花海咲季 キーホルダー ローソン"},
+    ]
+    strong_visual = [
+        {"canonical_jp": "花海佑芽", "distance": 0.112, "head_detected": True},
+        {"canonical_jp": "花海咲季", "distance": 0.175, "head_detected": True},
+    ]
+    res = build_deterministic_refinement(
+        ip_scope="学マス",
+        image_candidates=mercari_same_series,
+        visual_char_matches=strong_visual,
+    )
+    assert res["character_name"] == "花海佑芽"
+    assert res["category"] == "挂件"
+
+    # 2. 低置信/微弱间隔的视觉匹配不应覆写高置信煤炉搜图（模拟玩偶/模糊图回退）
+    weak_visual = [
+        {"canonical_jp": "秦谷美鈴", "distance": 0.235, "head_detected": True},
+        {"canonical_jp": "月村手毬", "distance": 0.244, "head_detected": True},
+    ]
+    res_fallback = build_deterministic_refinement(
+        ip_scope="学マス",
+        image_candidates=[
+            {"title": "学園アイドルマスター ちびぐるみ 月村手毬"},
+            {"title": "学マス 月村手毬 ぬいぐるみ"},
+        ],
+        visual_char_matches=weak_visual,
+    )
+    assert res_fallback["character_name"] == "月村手毬"
+
+
+def test_cli_gallery_parser():
+    args = cli.build_parser().parse_args(["gallery", "build", "--ip", "学マス", "--per-char", "5"])
+    assert args.command == "gallery"
+    assert args.action == "build"
+    assert args.ip_scope == "学マス"
+    assert args.per_char == 5

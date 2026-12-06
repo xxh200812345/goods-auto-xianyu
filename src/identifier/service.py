@@ -33,6 +33,8 @@ class IdentifierService:
         cropped_root: str | Path = Path("data") / "cropped",
         enable_image_search: bool = False,
         crop_backend: str | None = None,
+        enable_char_gallery: bool = True,
+        char_gallery_root: str | Path = Path("data") / "char_gallery",
     ) -> None:
         self.lens = lens or GoogleLensAdapter()
         self.llm = llm or LLMCleaner()
@@ -41,6 +43,32 @@ class IdentifierService:
         self.mercari = mercari if mercari is not None else (MercariAdapter() if enable_image_search else None)
         self.cropped_root = Path(cropped_root)
         self.crop_backend = crop_backend
+        self.enable_char_gallery = enable_char_gallery
+        self.char_gallery_root = Path(char_gallery_root)
+        self._gallery_matchers: dict[str, Any] = {}
+
+    def _match_character_gallery(self, image_path: Path | None, ip_scope: str | None) -> list[dict[str, Any]]:
+        if not self.enable_char_gallery or image_path is None or not ip_scope:
+            return []
+        prof = resolve_ip_scope(ip_scope)
+        key = prof.key if prof else ip_scope.strip().lower()
+        if not key:
+            return []
+        if key not in self._gallery_matchers:
+            try:
+                from src.identifier.char_gallery import CharacterGalleryMatcher
+
+                matcher = CharacterGalleryMatcher(key, gallery_root=self.char_gallery_root)
+                self._gallery_matchers[key] = matcher if matcher.is_ready else None
+            except Exception:
+                self._gallery_matchers[key] = None
+        matcher = self._gallery_matchers.get(key)
+        if matcher is None:
+            return []
+        try:
+            return matcher.match_as_dicts(image_path, top_k=3)
+        except Exception:
+            return []
 
     def import_photos(
         self,
@@ -137,6 +165,13 @@ class IdentifierService:
             candidates.extend(lens_hits)
             image_search_hits.extend(lens_hits)
 
+        # 4.5 角色参考图特征库匹配（仅对单品或非整桌合影启用，若对应 IP 已建库则零成本提准）
+        visual_char_matches: list[dict[str, Any]] = []
+        if primary_img is not None and effective_ip_scope and not (vision_info or {}).get("is_group_photo"):
+            visual_char_matches = self._match_character_gallery(primary_img, effective_ip_scope)
+            if visual_char_matches:
+                candidates.insert(0, {"source": "char_gallery", "matches": visual_char_matches})
+
         # 5. 约束精炼与四元组标准化（优先 OllamaRefiner / 词典确定性纠偏；兼容外部 OpenAI LLMCleaner）
         use_refiner_flow = (
             self.refiner is not None
@@ -163,6 +198,7 @@ class IdentifierService:
                 parent_context=parent_context,
                 vision_info=vision_info,
                 image_candidates=image_search_hits,
+                visual_char_matches=visual_char_matches,
                 jan_code=jan_code,
                 hint=hint or item.get("title"),
                 condition=(vision_info or {}).get("condition") or condition,
@@ -174,6 +210,7 @@ class IdentifierService:
                     parent_context=parent_context,
                     vision_info=vision_info,
                     image_candidates=image_search_hits,
+                    visual_char_matches=visual_char_matches,
                     jan_code=jan_code,
                     hint=hint or item.get("title"),
                     condition=(vision_info or {}).get("condition") or condition,

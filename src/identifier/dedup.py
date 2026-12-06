@@ -85,6 +85,12 @@ class DINOv2Embedder:
         from transformers import AutoImageProcessor, AutoModel
 
         device = self.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        if device.startswith("cuda") and torch.cuda.is_available():
+            frac = min(0.85, float(os.getenv("AI_MAX_VRAM_FRACTION", "0.85")))
+            try:
+                torch.cuda.set_per_process_memory_fraction(frac)
+            except Exception:
+                pass
         key = (self.model_id, device)
         if key not in _DINOV2_CACHE:
             processor = AutoImageProcessor.from_pretrained(self.model_id)

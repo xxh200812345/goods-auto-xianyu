@@ -78,6 +78,7 @@ class OllamaRefiner:
         parent_context: dict[str, Any] | None = None,
         vision_info: dict[str, Any] | None = None,
         image_candidates: list[dict[str, Any]] | None = None,
+        visual_char_matches: list[dict[str, Any]] | None = None,
         jan_code: str | None = None,
         hint: str | None = None,
         condition: str = "仅拆检无明显瑕",
@@ -89,6 +90,7 @@ class OllamaRefiner:
             parent_context=parent_context,
             vision_info=vision_info,
             image_candidates=image_candidates,
+            visual_char_matches=visual_char_matches,
             jan_code=jan_code,
             hint=hint,
             condition=condition,
@@ -124,6 +126,7 @@ class OllamaRefiner:
                 "character_name": deterministic["character_name"],
                 "category": deterministic["category"],
             },
+            "visual_char_matches": (visual_char_matches or [])[:3],
             "jan_code": jan_code or "",
             "hint": hint or "",
             "condition": condition,
@@ -158,6 +161,7 @@ def build_deterministic_refinement(
     parent_context: dict[str, Any] | None = None,
     vision_info: dict[str, Any] | None = None,
     image_candidates: list[dict[str, Any]] | None = None,
+    visual_char_matches: list[dict[str, Any]] | None = None,
     jan_code: str | None = None,
     hint: str | None = None,
     condition: str = "仅拆检无明显瑕",
@@ -168,6 +172,7 @@ def build_deterministic_refinement(
         parent_context=parent_context,
         vision_info=vision_info,
         image_candidates=image_candidates,
+        visual_char_matches=visual_char_matches,
         jan_code=jan_code,
         hint=hint,
         condition=condition,
@@ -187,6 +192,7 @@ def _build_deterministic_with_locks(
     parent_context: dict[str, Any] | None = None,
     vision_info: dict[str, Any] | None = None,
     image_candidates: list[dict[str, Any]] | None = None,
+    visual_char_matches: list[dict[str, Any]] | None = None,
     jan_code: str | None = None,
     hint: str | None = None,
     condition: str = "仅拆检无明显瑕",
@@ -230,12 +236,13 @@ def _build_deterministic_with_locks(
 
     effective_ip_key = ip_prof.key if ip_prof else ip_scope
 
-    # 2. 角色加权投票（彻底替代"长名字优先"的拼接匹配）
+    # 2. 角色加权投票（彻底替代"长名字优先"的拼接匹配；若提供角色视觉特征匹配，参与联合投票）
     primary_char, char_locked = _vote_character(
         cand_titles[:8],
         vision=vision,
         hint=hint or "",
         ip_scope=effective_ip_key,
+        visual_char_matches=visual_char_matches,
     )
     if primary_char is not None:
         character_name = primary_char.canonical_cn
@@ -370,8 +377,9 @@ def _vote_character(
     vision: dict[str, Any],
     hint: str,
     ip_scope: str | None,
+    visual_char_matches: list[dict[str, Any]] | None = None,
 ) -> tuple[Any | None, bool]:
-    """逐条对搜图候选与视觉线索做排名加权角色投票。"""
+    """逐条对搜图候选、视觉线索与角色特征库匹配结果做排名加权角色投票。"""
     votes: dict[str, float] = {}
     entries: dict[str, Any] = {}
 
@@ -396,6 +404,37 @@ def _vote_character(
         if ip_scope and score_candidate_for_ip(title, ip_scope) >= 5:
             w *= 1.35
         _cast(title, w)
+
+    # 角色官图/参考图特征库视觉投票（CCIP 头部距离越小越相似，按绝对距离与 Top1-Top2 间隔动态赋权）
+    if visual_char_matches:
+        top1 = visual_char_matches[0]
+        d1 = float(top1.get("distance", 1.0))
+        d2 = float(visual_char_matches[1].get("distance", 1.0)) if len(visual_char_matches) > 1 else 1.0
+        margin = max(0.0, d2 - d1)
+        head_det = bool(top1.get("head_detected", True))
+        top1_jp = str(top1.get("canonical_jp") or "")
+
+        vis_w = 0.0
+        if head_det and d1 <= 0.125 and margin >= 0.055:
+            # 极高置信且大间隔头部匹配：足以纠正整排“同柄模板不同角色”的煤炉搜图噪声
+            vis_w = 13.5
+        elif head_det and d1 <= 0.17 and margin >= 0.045:
+            vis_w = 9.0
+        elif head_det and d1 <= 0.21 and margin >= 0.025:
+            vis_w = 6.2
+        elif head_det and d1 <= 0.24 and margin >= 0.015:
+            vis_w = 4.0
+        elif d1 <= 0.22 and margin >= 0.030:
+            vis_w = 4.5
+        elif d1 <= 0.26 and margin >= 0.012:
+            vis_w = 2.0
+
+        if vis_w > 0 and top1_jp:
+            _cast(top1_jp, vis_w)
+            if len(visual_char_matches) > 1:
+                top2_jp = str(visual_char_matches[1].get("canonical_jp") or "")
+                if top2_jp and d2 <= 0.23:
+                    _cast(top2_jp, vis_w * 0.25)
 
     if not votes:
         return None, False
