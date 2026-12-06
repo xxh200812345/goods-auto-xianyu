@@ -17,6 +17,8 @@ data/raw_photos/*
 !data/raw_photos/.gitkeep
 data/cropped/*
 !data/cropped/.gitkeep
+data/dedup/*
+data/benchmark/*
 data/exports/*
 !data/exports/.gitkeep
 *.db

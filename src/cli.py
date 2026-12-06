@@ -12,8 +12,12 @@ from rich.console import Console
 from rich.table import Table
 
 from src import models
+from src.identifier.benchmark import collect_benchmark_dataset, evaluate_benchmark
+from src.identifier.cropper import crop_goods_photo_detailed, generate_debug_gallery
+from src.identifier.dedup import deduplicate_crops, list_dedup_backends
+from src.identifier.detectors import create_detector, list_backends
 from src.identifier.refiner import OllamaRefiner
-from src.identifier.service import IdentifierService
+from src.identifier.service import IdentifierService, _expand_image_paths
 from src.identifier.vision import OllamaVisionIdentifier
 from src.pricing.cli import render_summary
 from src.pricing.service import PriceService
@@ -31,12 +35,46 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", type=Path, default=models.DEFAULT_DB_PATH, help="SQLite 数据库路径")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # 0. crop（独立切图与质检调试）
+    p_cr = sub.add_parser("crop", help="独立测试多谷合照切图并输出带框质检图（不写库）")
+    p_cr.add_argument("paths", nargs="+", help="图片路径或包含图片的目录")
+    p_cr.add_argument("--out", type=Path, default=Path("data/cropped/preview"), help="切图输出目录")
+    p_cr.add_argument(
+        "--backend",
+        choices=list_backends(),
+        default=None,
+        help="检测后端（默认读取 CROP_BACKEND 或 auto）",
+    )
+    p_cr.add_argument("--no-tile", action="store_true", help="禁用 2x2 重叠切片检测")
+    p_cr.add_argument("--debug", action="store_true", help="在输出目录生成 *_debug.jpg 带框质检图")
+    p_cr.add_argument("--box-threshold", type=float, default=None, help="覆盖 Grounding DINO 框阈值")
+    p_cr.add_argument("--prompt", default=None, help="覆盖开放词表检测提示词")
+
+    # 0.5 dedup（切图去重与同柄聚类）
+    p_dd = sub.add_parser("dedup", help="对切图目录做同柄去重聚类并生成质检画廊（默认单张照片内去重）")
+    p_dd.add_argument("cropped_dir", type=Path, help="切图所在目录（包含 *_crop_*.jpg）")
+    p_dd.add_argument("--out", type=Path, default=Path("data/dedup/preview"), help="去重产物输出目录")
+    p_dd.add_argument("--scope", choices=("per_photo", "global"), default="per_photo", help="去重范围，默认 per_photo")
+    p_dd.add_argument("--backend", choices=list_dedup_backends(), default=None, help="特征提取后端（默认 dinov2）")
+    p_dd.add_argument("--threshold", type=float, default=0.79, help="余弦相似度合并阈值，默认 0.79")
+    p_dd.add_argument("--no-gallery", action="store_true", help="不生成 HTML 质检画廊")
+
+    # 0.8 benchmark（真实网站采集测试集 + 双组准确率评测）
+    p_bm = sub.add_parser("benchmark", help="采集真实网站测试集（collect）或运行准确率评测（eval）")
+    p_bm.add_argument("action", choices=("collect", "eval"), help="collect=采集测试集 | eval=运行先验/盲测对比评测")
+    p_bm.add_argument("--dir", dest="dataset_dir", type=Path, default=Path("data/benchmark/gakumas_50"), help="基准数据集目录")
+    p_bm.add_argument("--ip", dest="ip_scope", default="学マス", help="目标 IP 关键词，默认 学マス")
+    p_bm.add_argument("--no-vision", action="store_true", help="eval 时禁用本地视觉模型")
+    p_bm.add_argument("--no-image-search", action="store_true", help="eval 时禁用 Mercari 以图搜图")
+    p_bm.add_argument("--no-refiner-llm", action="store_true", help="eval 时禁用 qwen3 精炼（仅词典确定性）")
+
     # 1. import
     p_imp = sub.add_parser("import", help="导入谷子照片（可选指定 --ip 范围先验与自动切图）")
     p_imp.add_argument("paths", nargs="+", help="图片路径或包含图片的目录")
     p_imp.add_argument("--batch", dest="batch_id", help="批次号（默认按当前时间生成）")
     p_imp.add_argument("--ip", dest="ip_scope", help="批次 IP 先验范围（如 にじさんじ / 彩虹社 / 学マス）")
     p_imp.add_argument("--crop", action="store_true", help="导入阶段即切分为父组 + 子单品")
+    p_imp.add_argument("--crop-backend", choices=list_backends(), default=None, help="切图检测后端")
 
     # 2. identify
     p_id = sub.add_parser("identify", help="识别 raw 商品（判Set/查Set -> 切单品 -> 词典与qwen3纠偏）")
@@ -48,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_id.add_argument("--no-refiner", action="store_true", help="禁用本地 Ollama qwen3:30b 约束纠偏")
     p_id.add_argument("--no-image-search", action="store_true", help="禁用 Mercari JP 原生以图搜图")
     p_id.add_argument("--no-split", action="store_true", help="禁用合照自动切分为 Group 子单品")
+    p_id.add_argument("--crop-backend", choices=list_backends(), default=None, help="切图检测后端")
 
     # 3. price
     p_pr = sub.add_parser("price", help="查价：传关键词实时查，或不传参数批量给 identified 商品查价")
@@ -94,10 +133,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "device":
         return _handle_device(args, console)
 
+    if args.command == "crop":
+        return _handle_crop(args, console)
+
+    if args.command == "dedup":
+        return _handle_dedup(args, console)
+
+    if args.command == "benchmark":
+        return _handle_benchmark(args, console)
+
     conn = models.connect(args.db)
     try:
         if args.command == "import":
-            svc = IdentifierService()
+            svc = IdentifierService(crop_backend=args.crop_backend)
             ids = svc.import_photos(
                 conn,
                 args.paths,
@@ -123,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
                 vision=vision,
                 refiner=refiner,
                 enable_image_search=not args.no_image_search,
+                crop_backend=args.crop_backend,
             )
             if args.item_id is not None:
                 item = svc.identify_item(
@@ -215,6 +264,92 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         conn.close()
+
+
+def _handle_crop(args: argparse.Namespace, console: Console) -> int:
+    image_files = _expand_image_paths(args.paths)
+    det_kwargs: dict[str, object] = {}
+    if args.box_threshold is not None:
+        det_kwargs["box_threshold"] = args.box_threshold
+    if args.prompt is not None:
+        det_kwargs["prompt"] = args.prompt
+
+    detector = create_detector(args.backend, **det_kwargs)
+    console.print(
+        f"[cyan]开始切图[/cyan]: 共 {len(image_files)} 张 | 后端=[bold]{detector.name}[/bold] | "
+        f"切片={'关' if args.no_tile else '开'} | 输出={args.out}"
+    )
+    total_crops = 0
+    for idx, img_path in enumerate(image_files, start=1):
+        res = crop_goods_photo_detailed(
+            img_path,
+            args.out,
+            detector=detector,
+            enable_tiling=not args.no_tile,
+            save_debug=args.debug,
+        )
+        total_crops += len(res.boxes)
+        dbg_info = f" | 质检图={res.debug_path.name}" if res.debug_path else ""
+        console.print(
+            f"  [{idx:02d}/{len(image_files):02d}] {img_path.name} -> 检出 [green]{len(res.boxes)}[/green] 件{dbg_info}"
+        )
+    console.print(f"[green]切图完成[/green]: {len(image_files)} 张原图共检出 {total_crops} 件谷子，已保存到 {args.out}")
+    if args.debug:
+        gallery = generate_debug_gallery(args.out)
+        console.print(f"[cyan]质检画廊已生成[/cyan]: {gallery.resolve().as_uri()}")
+    return 0
+
+
+def _handle_dedup(args: argparse.Namespace, console: Console) -> int:
+    manifest = deduplicate_crops(
+        args.cropped_dir,
+        args.out,
+        scope=args.scope,
+        backend=args.backend,
+        threshold=args.threshold,
+        save_gallery=not args.no_gallery,
+    )
+    pct = manifest["reduction_ratio"] * 100.0
+    console.print(
+        f"[green]去重完成[/green]: 后端=[bold]{manifest['backend']}[/bold] | 范围={manifest['scope']} | "
+        f"原图 {manifest['total_photos']} 张 | 切图 {manifest['total_crops']} 件 → "
+        f"唯一款 [bold]{manifest['unique_clusters']}[/bold] 款（复数簇 {manifest['duplicate_clusters']} 个，压缩 {pct:.1f}%）"
+    )
+    console.print(f"  清单: {manifest['manifest_path']}")
+    if manifest.get("gallery_path"):
+        console.print(f"  质检画廊: {Path(manifest['gallery_path']).as_uri()}")
+    return 0
+
+
+def _handle_benchmark(args: argparse.Namespace, console: Console) -> int:
+    if args.action == "collect":
+        console.print(f"[cyan]开始从 Mercari JP + 骏河屋 采集 {args.ip_scope} 真实测试集...[/cyan]")
+        ds = collect_benchmark_dataset(args.dataset_dir, ip_scope=args.ip_scope)
+        console.print(
+            f"[green]采集完成[/green]: 共 [bold]{ds['total_samples']}[/bold] 件 | "
+            f"来源={ds['by_platform']} | 品类={ds['by_category']}"
+        )
+        console.print(f"  数据清单: {ds['dataset_path']}")
+        console.print(f"  预览画廊: {Path(ds['gallery_path']).as_uri()}")
+        return 0
+
+    console.print(f"[cyan]开始运行双组评测（--ip {args.ip_scope} 先验 vs 盲测）...[/cyan]")
+    rep = evaluate_benchmark(
+        args.dataset_dir,
+        ip_prior=args.ip_scope,
+        use_vision=not args.no_vision,
+        use_image_search=not args.no_image_search,
+        use_refiner_llm=not args.no_refiner_llm,
+    )
+    for key, label in (("ip_prior", f"A组 (--ip {args.ip_scope})"), ("blind", "B组 (盲测)")):
+        m = rep["arms"][key]["metrics"]
+        console.print(
+            f"[green]{label}[/green] | IP={m['ip_accuracy']*100:.1f}% | "
+            f"角色={m['character_accuracy']*100:.1f}% | 品类={m['category_accuracy']*100:.1f}% | "
+            f"三项全对={m['all3_exact_accuracy']*100:.1f}% | 平均耗时={m['avg_sec_per_item']}s/件"
+        )
+    console.print(f"  评测报告: {Path(rep['report_html']).as_uri()}")
+    return 0
 
 
 def _handle_device(args: argparse.Namespace, console: Console) -> int:

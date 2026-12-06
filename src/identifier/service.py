@@ -32,6 +32,7 @@ class IdentifierService:
         mercari: MercariAdapter | None = None,
         cropped_root: str | Path = Path("data") / "cropped",
         enable_image_search: bool = False,
+        crop_backend: str | None = None,
     ) -> None:
         self.lens = lens or GoogleLensAdapter()
         self.llm = llm or LLMCleaner()
@@ -39,6 +40,7 @@ class IdentifierService:
         self.refiner = refiner
         self.mercari = mercari if mercari is not None else (MercariAdapter() if enable_image_search else None)
         self.cropped_root = Path(cropped_root)
+        self.crop_backend = crop_backend
 
     def import_photos(
         self,
@@ -61,7 +63,11 @@ class IdentifierService:
 
         for img_path in image_files:
             if auto_crop:
-                cropped = crop_goods_photo(img_path, self.cropped_root / batch)
+                cropped = crop_goods_photo(
+                    img_path,
+                    self.cropped_root / batch,
+                    backend=self.crop_backend,
+                )
                 for c_path in cropped:
                     created_ids.append(models.add_item(conn, [str(c_path)], batch_id=batch, **extra))
             else:
@@ -242,7 +248,11 @@ class IdentifierService:
         ):
             batch = updated_item.get("batch_id") or datetime.now().strftime("%Y%m%d_%H%M%S")
             try:
-                cropped = crop_goods_photo(primary_img, self.cropped_root / batch)
+                cropped = crop_goods_photo(
+                    primary_img,
+                    self.cropped_root / batch,
+                    backend=self.crop_backend,
+                )
             except Exception:
                 cropped = [primary_img]
 

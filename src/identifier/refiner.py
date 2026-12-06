@@ -11,9 +11,11 @@ import httpx
 from src.identifier.catalog import (
     category_to_jp,
     extract_series_candidates,
+    load_profiles,
     match_characters_in_text,
     normalize_category,
     resolve_ip_scope,
+    score_candidate_for_ip,
 )
 
 DEFAULT_OLLAMA_BASE = "http://localhost:11434"
@@ -82,7 +84,7 @@ class OllamaRefiner:
         use_llm: bool = True,
     ) -> dict[str, str]:
         """融合多源线索并产出标准化四元组 + group_kind + 查价关键词 + 闲鱼文案。"""
-        deterministic = build_deterministic_refinement(
+        deterministic, locks = _build_deterministic_with_locks(
             ip_scope=ip_scope,
             parent_context=parent_context,
             vision_info=vision_info,
@@ -142,7 +144,7 @@ class OllamaRefiner:
             resp.raise_for_status()
             raw_text = str(resp.json().get("response") or "")
             parsed = _parse_json_response(raw_text)
-            return _merge_with_fallback(parsed, deterministic)
+            return _merge_with_fallback(parsed, deterministic, locks=locks)
         except Exception:
             return deterministic
         finally:
@@ -160,33 +162,58 @@ def build_deterministic_refinement(
     hint: str | None = None,
     condition: str = "仅拆检无明显瑕",
 ) -> dict[str, str]:
-    """零依赖确定性融合：词典纠偏 + 父组继承 + 煤炉以图搜图高频柄名提取。"""
+    """零依赖确定性融合：加权证据投票 + 词典纠偏 + 父组继承 + 煤炉以图搜图高频柄名提取。"""
+    result, _ = _build_deterministic_with_locks(
+        ip_scope=ip_scope,
+        parent_context=parent_context,
+        vision_info=vision_info,
+        image_candidates=image_candidates,
+        jan_code=jan_code,
+        hint=hint,
+        condition=condition,
+    )
+    return result
+
+
+def _rank_weight(rank: int) -> float:
+    """以图搜图排名权重：Top-1 最高，随排名平滑衰减。"""
+    weights = (3.2, 2.2, 1.6, 1.2, 1.0, 0.85, 0.75, 0.65)
+    return weights[rank] if rank < len(weights) else 0.5
+
+
+def _build_deterministic_with_locks(
+    *,
+    ip_scope: str | None = None,
+    parent_context: dict[str, Any] | None = None,
+    vision_info: dict[str, Any] | None = None,
+    image_candidates: list[dict[str, Any]] | None = None,
+    jan_code: str | None = None,
+    hint: str | None = None,
+    condition: str = "仅拆检无明显瑕",
+) -> tuple[dict[str, str], set[str]]:
+    """执行加权证据投票，并返回 (结果字典, 高置信锁定字段集合)。"""
     vision = vision_info or {}
     parent = parent_context or {}
     candidates = image_candidates or []
-    cand_titles = [str(c.get("title") or "") for c in candidates if c.get("title") and "専用" not in str(c.get("title") or "")]
+    cand_titles = [
+        str(c.get("title") or "").strip()
+        for c in candidates
+        if c.get("title") and "専用" not in str(c.get("title") or "")
+    ]
+    locks: set[str] = set()
 
-    combined_text = " ".join(
-        filter(
-            None,
-            [
-                hint or "",
-                vision.get("ocr_text", ""),
-                vision.get("ip_name_jp", ""),
-                vision.get("ip_name_cn", ""),
-                vision.get("character_name", ""),
-                vision.get("search_keyword_jp", ""),
-                " ".join(cand_titles[:6]),
-            ],
-        )
-    )
-
-    # 1. IP 判定（优先级：ip_scope > parent_context > 词典命中 > vision）
+    # 1. IP 判定（优先级：ip_scope > parent_context > 加权投票（搜图标题 + 角色反推 + 视觉/hint））
     ip_prof = resolve_ip_scope(ip_scope) if ip_scope else None
+    if ip_prof is not None:
+        locks.add("ip_name")
     if ip_prof is None and parent.get("ip_name"):
         ip_prof = resolve_ip_scope(parent["ip_name"])
+        if ip_prof is not None:
+            locks.add("ip_name")
     if ip_prof is None:
-        ip_prof = resolve_ip_scope(combined_text)
+        ip_prof, ip_locked = _vote_ip_profile(cand_titles[:8], vision, hint or "")
+        if ip_locked:
+            locks.add("ip_name")
 
     if ip_prof:
         ip_name = f"{ip_prof.canonical_cn} {ip_prof.canonical_jp}"
@@ -201,26 +228,38 @@ def build_deterministic_refinement(
         ).strip()
         ip_jp = (vision.get("ip_name_jp") or ip_name).strip()
 
-    # 2. 角色纠偏（词典命中优先于视觉裸输出）
-    char_hits = match_characters_in_text(combined_text, ip_scope=ip_prof.key if ip_prof else ip_scope)
-    if char_hits:
-        # 优先取在 vision/hint 中直接出现的角色，否则取最高分命中
-        primary_char = char_hits[0]
+    effective_ip_key = ip_prof.key if ip_prof else ip_scope
+
+    # 2. 角色加权投票（彻底替代"长名字优先"的拼接匹配）
+    primary_char, char_locked = _vote_character(
+        cand_titles[:8],
+        vision=vision,
+        hint=hint or "",
+        ip_scope=effective_ip_key,
+    )
+    if primary_char is not None:
         character_name = primary_char.canonical_cn
         character_jp = primary_char.canonical_jp
+        if char_locked:
+            locks.add("character_name")
     else:
         character_name = str(vision.get("character_name") or "").strip()
         character_jp = character_name
 
     # 3. 柄名 / 系列名（优先：以图搜图高频提取 > OCR/hint 提取 > 父组继承）
-    series_hits = extract_series_candidates([hint or "", vision.get("ocr_text", ""), *cand_titles])
+    series_hits = extract_series_candidates([hint or "", vision.get("ocr_text", ""), *cand_titles[:8]])
     series_name = series_hits[0] if series_hits else str(parent.get("series_name") or "").strip()
 
-    # 4. 品类标准化
-    raw_cat_text = " ".join(
-        filter(None, [vision.get("category", ""), hint or "", " ".join(cand_titles[:4]), parent.get("category", "")])
+    # 4. 品类加权投票（搜图标题逐条投票 + 视觉品类辅助，避免被单条噪声覆盖）
+    category, cat_locked = _vote_category(
+        cand_titles[:6],
+        vision=vision,
+        hint=hint or "",
+        parent_category=str(parent.get("category") or ""),
+        ip_scope=effective_ip_key,
     )
-    category = normalize_category(raw_cat_text)
+    if cat_locked:
+        locks.add("category")
     category_jp = category_to_jp(category)
 
     # 5. Group 类型判断
@@ -229,7 +268,7 @@ def build_deterministic_refinement(
         group_kind = "single"
     elif not is_group:
         group_kind = "single"
-    elif series_name or (len(char_hits) <= 2 and category != "周边"):
+    elif series_name or (primary_char is not None and category != "周边"):
         group_kind = "set_group"
     else:
         group_kind = "mixed_group"
@@ -264,17 +303,145 @@ def build_deterministic_refinement(
     if jan_code:
         desc_lines.append(f"条码参考：{jan_code}")
 
-    return {
-        "group_kind": group_kind,
-        "ip_name": ip_name,
-        "series_name": series_name,
-        "character_name": character_name,
-        "category": category,
-        "condition": cond,
-        "search_keyword_jp": search_keyword_jp,
-        "title": title,
-        "description": "\n".join(desc_lines),
-    }
+    return (
+        {
+            "group_kind": group_kind,
+            "ip_name": ip_name,
+            "series_name": series_name,
+            "character_name": character_name,
+            "category": category,
+            "condition": cond,
+            "search_keyword_jp": search_keyword_jp,
+            "title": title,
+            "description": "\n".join(desc_lines),
+        },
+        locks,
+    )
+
+
+def _vote_ip_profile(
+    cand_titles: list[str],
+    vision: dict[str, Any],
+    hint: str,
+) -> tuple[Any | None, bool]:
+    """基于搜图标题、角色反推与视觉线索对内置 IP 做加权投票。"""
+    profiles = load_profiles()
+    scores: dict[str, float] = {}
+
+    def _add_text_votes(text: str, weight: float) -> None:
+        if not text:
+            return
+        prof = resolve_ip_scope(text)
+        if prof:
+            scores[prof.key] = scores.get(prof.key, 0.0) + weight
+        # 角色反推 IP
+        for ch in match_characters_in_text(text):
+            scores[ch.ip_key] = scores.get(ch.ip_key, 0.0) + weight * 0.75
+
+    _add_text_votes(hint, 4.0)
+    _add_text_votes(
+        " ".join(
+            filter(
+                None,
+                [
+                    str(vision.get("ip_name_jp") or ""),
+                    str(vision.get("ip_name_cn") or ""),
+                    str(vision.get("ocr_text") or ""),
+                ],
+            )
+        ),
+        1.8,
+    )
+    for rank, title in enumerate(cand_titles):
+        _add_text_votes(title, _rank_weight(rank))
+
+    if not scores:
+        return None, False
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    top_key, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    locked = top_score >= 2.5 and top_score >= second_score * 1.35
+    return profiles.get(top_key), locked
+
+
+def _vote_character(
+    cand_titles: list[str],
+    *,
+    vision: dict[str, Any],
+    hint: str,
+    ip_scope: str | None,
+) -> tuple[Any | None, bool]:
+    """逐条对搜图候选与视觉线索做排名加权角色投票。"""
+    votes: dict[str, float] = {}
+    entries: dict[str, Any] = {}
+
+    def _cast(text: str, weight: float) -> None:
+        if not text:
+            return
+        hits = match_characters_in_text(text, ip_scope=ip_scope)
+        if not hits:
+            return
+        # 若一条标题里出现多个角色（例如合集/对比），分摊权重避免多人拼团帖刷票
+        per_w = weight / float(len(hits))
+        for ch in hits:
+            votes[ch.canonical_jp] = votes.get(ch.canonical_jp, 0.0) + per_w
+            entries[ch.canonical_jp] = ch
+
+    _cast(hint, 4.5)
+    _cast(str(vision.get("ocr_text") or ""), 2.0)
+    _cast(str(vision.get("character_name") or ""), 1.2)
+
+    for rank, title in enumerate(cand_titles):
+        w = _rank_weight(rank)
+        if ip_scope and score_candidate_for_ip(title, ip_scope) >= 5:
+            w *= 1.35
+        _cast(title, w)
+
+    if not votes:
+        return None, False
+    ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+    top_jp, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    # Top-1 搜图或高票领先时锁定角色，防止纯文本 LLM 幻觉覆盖
+    locked = top_score >= 2.5 and (second_score == 0.0 or top_score >= second_score * 1.25)
+    return entries[top_jp], locked
+
+
+def _vote_category(
+    cand_titles: list[str],
+    *,
+    vision: dict[str, Any],
+    hint: str,
+    parent_category: str,
+    ip_scope: str | None,
+) -> tuple[str, bool]:
+    """逐条对搜图候选与视觉识别做品类加权投票。"""
+    votes: dict[str, float] = {}
+
+    def _cast(text: str, weight: float) -> None:
+        if not text:
+            return
+        cat = normalize_category(text)
+        if cat and cat != "周边":
+            votes[cat] = votes.get(cat, 0.0) + weight
+
+    _cast(hint, 4.5)
+    _cast(str(vision.get("category") or ""), 2.2)
+    _cast(parent_category, 1.2)
+
+    for rank, title in enumerate(cand_titles):
+        w = _rank_weight(rank)
+        if ip_scope and score_candidate_for_ip(title, ip_scope) >= 5:
+            w *= 1.3
+        _cast(title, w)
+
+    if not votes:
+        return "周边", False
+    ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+    top_cat, top_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    locked = top_score >= 2.5 and (second_score == 0.0 or top_score >= second_score * 1.2)
+    return top_cat, locked
 
 
 def _parse_json_response(text: str) -> dict[str, Any]:
@@ -292,7 +459,13 @@ def _parse_json_response(text: str) -> dict[str, Any]:
         return {}
 
 
-def _merge_with_fallback(parsed: dict[str, Any], fallback: dict[str, str]) -> dict[str, str]:
+def _merge_with_fallback(
+    parsed: dict[str, Any],
+    fallback: dict[str, str],
+    *,
+    locks: set[str] | None = None,
+) -> dict[str, str]:
+    locked = locks or set()
     out = dict(fallback)
     for k in (
         "group_kind",
@@ -305,6 +478,9 @@ def _merge_with_fallback(parsed: dict[str, Any], fallback: dict[str, str]) -> di
         "title",
         "description",
     ):
+        if k in locked and fallback.get(k):
+            # 高置信词典+搜图投票锁定的核心字段不允许纯文本大模型推翻
+            continue
         val = str(parsed.get(k) or "").strip()
         if val:
             out[k] = val

@@ -229,6 +229,7 @@ def test_set_first_crop_and_group_decision_and_export(tmp_path: Path):
         vision=FakeVision(),
         cropped_root=tmp_path / "cropped",
         enable_image_search=False,
+        crop_backend="opencv",
     )
     ids = svc.import_photos(conn, [photo], batch_id="b_set", ip_scope="にじさんじ")
     assert len(ids) == 1

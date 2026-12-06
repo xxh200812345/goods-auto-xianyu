@@ -32,10 +32,46 @@ def _make_group_photo(path: Path) -> Path:
 
 def test_crop_goods_photo_splits_multiple_items(tmp_path: Path):
     src = _make_group_photo(tmp_path / "合照测试.jpg")
-    cropped = crop_goods_photo(src, tmp_path / "out")
+    cropped = crop_goods_photo(src, tmp_path / "out", backend="opencv", save_debug=True)
     assert len(cropped) == 3
     for p in cropped:
         assert p.exists() and p.stat().st_size > 0
+    assert (tmp_path / "out" / "合照测试_debug.jpg").exists()
+
+
+def test_crop_pluggable_detector_tiling_nms_and_nested_resolution(tmp_path: Path):
+    from src.identifier.cropper import crop_goods_photo_detailed
+    from src.identifier.detectors import DetectedBox, register_detector
+
+    src = _make_group_photo(tmp_path / "plug_test.jpg")
+
+    class FakeDetector:
+        name = "fake_dino"
+        supports_tiling = False
+
+        def detect(self, image):
+            # 返回：1 个包住 2 个小框的连体大框 + 2 个重复框 + 1 个独立框 + 1 个内部小碎片
+            return [
+                DetectedBox(50, 120, 560, 450, score=0.95, label="group"),  # 套住下面两个，应被剔除
+                DetectedBox(90, 210, 270, 390, score=0.88, label="badge"),
+                DetectedBox(94, 214, 268, 388, score=0.72, label="badge"),  # 与上面高 IoU，应被 NMS 去掉
+                DetectedBox(365, 175, 535, 425, score=0.91, label="card"),
+                DetectedBox(390, 200, 510, 350, score=0.60, label="face"),  # 仅被单个大框包含的内部碎片，应被剔除
+                DetectedBox(635, 215, 805, 385, score=0.85, label="badge"),
+            ]
+
+    register_detector("fake_unit", lambda **_: FakeDetector())
+    res = crop_goods_photo_detailed(
+        src,
+        tmp_path / "out_fake",
+        backend="fake_unit",
+        save_debug=True,
+    )
+    assert res.backend_name == "fake_dino"
+    assert len(res.boxes) == 3
+    assert [b.x1 for b in res.boxes] == [90, 365, 635]
+    assert len(res.crop_paths) == 3
+    assert res.debug_path is not None and res.debug_path.exists()
 
 
 def test_llm_cleaner_offline_fallback_and_mock_response():
@@ -77,6 +113,7 @@ def test_full_end_to_end_pipeline_offline(tmp_path: Path):
     id_svc = IdentifierService(
         llm=LLMCleaner(api_key=""),  # 强制走离线模板
         cropped_root=tmp_path / "cropped",
+        crop_backend="opencv",
     )
     ids = id_svc.import_photos(conn, [photo], batch_id="b_e2e", auto_crop=True)
     assert len(ids) == 3
@@ -184,3 +221,42 @@ def test_preprocess_and_ollama_vision_mock(tmp_path: Path):
     assert res["ip_name_jp"] == "ハイキュー!!"
     assert res["search_keyword_jp"] == "ハイキュー 缶バッジ 日向翔陽"
     assert res["confidence"] == "high"
+
+
+def test_deduplicate_crops_per_photo_and_gallery(tmp_path: Path):
+    from src.identifier.dedup import deduplicate_crops
+
+    crop_dir = tmp_path / "crops"
+    crop_dir.mkdir()
+
+    # 照片 A：2 张相同的蓝色圆吧唧 + 1 张结构/颜色完全不同的条纹卡
+    blue = np.full((200, 200, 3), 240, dtype=np.uint8)
+    cv2.circle(blue, (100, 100), 70, (200, 80, 40), -1)
+    green = np.full((200, 200, 3), 20, dtype=np.uint8)
+    green[:, :100] = (40, 220, 60)
+    green[100:, :] = (30, 80, 220)
+
+    for name, arr in [
+        ("IMG_A_crop_01.jpg", blue),
+        ("IMG_A_crop_02.jpg", blue),
+        ("IMG_A_crop_03.jpg", green),
+        ("IMG_B_crop_01.jpg", blue),  # 不同原图，per_photo 模式下不应与 IMG_A 合并
+    ]:
+        ok, buf = cv2.imencode(".jpg", arr)
+        assert ok
+        buf.tofile(str(crop_dir / name))
+
+    manifest = deduplicate_crops(
+        crop_dir,
+        tmp_path / "dedup_out",
+        scope="per_photo",
+        backend="phash",
+        threshold=0.90,
+        save_gallery=True,
+    )
+    assert manifest["total_photos"] == 2
+    assert manifest["total_crops"] == 4
+    assert manifest["unique_clusters"] == 3
+    assert manifest["duplicate_clusters"] == 1
+    assert Path(manifest["manifest_path"]).exists()
+    assert Path(manifest["gallery_path"]).exists()
