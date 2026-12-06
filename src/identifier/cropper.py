@@ -427,32 +427,44 @@ def save_debug_overlay(
     canvas = image.copy()
     draw = ImageDraw.Draw(canvas)
     w, h = canvas.size
-    line_w = max(3, int(round(min(w, h) / 360)))
-    font_size = max(18, int(round(min(w, h) / 48)))
+    line_w = max(5, int(round(min(w, h) / 220)))
+    font_size = max(32, int(round(min(w, h) / 26)))
 
-    try:
-        font = ImageFont.truetype("arial.ttf", font_size)
-    except Exception:
+    font = None
+    for fname in ("arialbd.ttf", "msyhbd.ttc", "arial.ttf"):
+        try:
+            font = ImageFont.truetype(fname, font_size)
+            break
+        except Exception:
+            continue
+    if font is None:
         font = ImageFont.load_default()
 
     palette = [
-        (230, 57, 70),
-        (29, 155, 240),
-        (42, 157, 143),
-        (233, 196, 106),
-        (155, 93, 229),
-        (244, 162, 97),
+        (220, 38, 38),
+        (29, 78, 216),
+        (5, 150, 105),
+        (217, 119, 6),
+        (124, 58, 237),
+        (219, 39, 119),
     ]
 
     for idx, box in enumerate(boxes, start=1):
         color = palette[(idx - 1) % len(palette)]
         draw.rectangle([box.x1, box.y1, box.x2, box.y2], outline=color, width=line_w)
-        tag = f"#{idx:02d} {box.score:.2f}"
+        tag = f"#{idx:02d}"
         tb = draw.textbbox((box.x1, box.y1), tag, font=font)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        ty = max(0, box.y1 - th - 6)
-        draw.rectangle([box.x1, ty, box.x1 + tw + 10, ty + th + 6], fill=color)
-        draw.text((box.x1 + 5, ty + 2), tag, fill=(255, 255, 255), font=font)
+        pad_x, pad_y = 12, 8
+        ty = max(0, box.y1 - th - pad_y * 2)
+        tx = min(max(0, box.x1), max(0, w - tw - pad_x * 2))
+        draw.rectangle(
+            [tx, ty, tx + tw + pad_x * 2, ty + th + pad_y * 2],
+            fill=color,
+            outline=(255, 255, 255),
+            width=max(2, line_w // 2),
+        )
+        draw.text((tx + pad_x, ty + pad_y - 2), tag, fill=(255, 255, 255), font=font)
 
     header = f"backend={backend_name} | items={len(boxes)}"
     hb = draw.textbbox((12, 12), header, font=font)

@@ -307,13 +307,26 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                 st.rerun()
 
 
+def _badge_html(text: str, bg: str, fg: str = "#ffffff", font_px: int = 16) -> str:
+    return (
+        f'<span style="display:inline-block;background:{bg};color:{fg};'
+        f'font-size:{font_px}px;font-weight:700;padding:3px 10px;border-radius:6px;'
+        f'margin:0 6px 4px 0;line-height:1.35;">{text}</span>'
+    )
+
+
 def _render_group_card(
     conn,
     group: dict[str, Any],
     children: list[dict[str, Any]],
     *,
     tier_filter: str = "all",
+    tag_style: dict[str, Any] | None = None,
 ) -> None:
+    style = tag_style or {"font_px": 16, "main_bg": "#1d4ed8", "merge_bg": "#ea580c"}
+    font_px = int(style["font_px"])
+    main_bg = str(style["main_bg"])
+    merge_bg = str(style["merge_bg"])
     gid = group["id"]
     total_pieces = sum(max(1, int(c.get("quantity") or 1)) for c in children)
     child_sum = round(
@@ -342,12 +355,18 @@ def _render_group_card(
                     st.image(data, use_container_width=True)
             st.caption(f"状态: `{group['status']}` | 当前决策: `{group.get('sell_mode')}`")
             if dedup_trace:
-                entered_str = " ".join(dedup_trace["entered_tags"])
-                merged_str = "；".join(dedup_trace["merged_map"]) if dedup_trace["merged_map"] else "无（全部独立）"
-                st.info(
-                    f"**切图追踪（共切出 {dedup_trace['total_crops']} 框）**\n\n"
-                    f"- 进入检测：`{entered_str}`\n"
-                    f"- 去重合并：`{merged_str}`"
+                entered_badges = "".join(_badge_html(t, main_bg, "#ffffff", font_px) for t in dedup_trace["entered_tags"])
+                if dedup_trace["merged_map"]:
+                    merged_badges = "".join(_badge_html(m, merge_bg, "#ffffff", max(13, font_px - 1)) for m in dedup_trace["merged_map"])
+                else:
+                    merged_badges = _badge_html("无合并（全部独立）", "#475569", "#ffffff", max(13, font_px - 1))
+                st.markdown(
+                    f'<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;margin-top:6px;">'
+                    f'<div style="font-size:{font_px}px;font-weight:700;margin-bottom:6px;">切图追踪（共切出 {dedup_trace["total_crops"]} 框）</div>'
+                    f'<div style="margin-bottom:6px;"><span style="font-size:{max(13, font_px - 1)}px;font-weight:600;margin-right:6px;">进入检测：</span>{entered_badges}</div>'
+                    f'<div><span style="font-size:{max(13, font_px - 1)}px;font-weight:600;margin-right:6px;">去重合并：</span>{merged_badges}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True,
                 )
             elif debug_path is not None and show_boxes:
                 st.caption("绿框为已自动切出区域，若桌面有未框中物品即为漏切")
@@ -389,21 +408,29 @@ def _render_group_card(
             for ch in visible_children:
                 cid = ch["id"]
                 c_imgs = ch.get("image_paths") or []
-                crop_label = ""
+                badges: list[str] = [_badge_html(f"子项 #{cid}", "#334155", "#ffffff", font_px)]
                 if c_imgs:
                     fname = Path(c_imgs[0]).name
                     t_info = (dedup_trace.get("by_rep_name") or {}).get(fname)
                     if t_info:
+                        badges.append(_badge_html(f"原图框 {t_info['rep_tag']}", main_bg, "#ffffff", font_px))
                         if t_info["dropped_tags"]:
-                            crop_label = (
-                                f" · 原图框 `{t_info['rep_tag']}`"
-                                f"（合并了 `{' '.join(t_info['dropped_tags'])}`，最低相似度 {t_info['min_sim']}）"
+                            badges.append(
+                                _badge_html(
+                                    f"已合并 {' '.join(t_info['dropped_tags'])} (sim≥{t_info['min_sim']})",
+                                    merge_bg,
+                                    "#ffffff",
+                                    max(13, font_px - 1),
+                                )
                             )
                         else:
-                            crop_label = f" · 原图框 `{t_info['rep_tag']}`（独立未合并）"
+                            badges.append(_badge_html("独立未合并", "#0f766e", "#ffffff", max(13, font_px - 1)))
                     else:
-                        crop_label = f" · 原图框 `{_crop_tag(fname)}`"
-                st.caption(f"子项 #{cid}{crop_label} · {_format_conf_badge(ch)}")
+                        badges.append(_badge_html(f"原图框 {_crop_tag(fname)}", main_bg, "#ffffff", font_px))
+                tier = str(ch.get("confidence_tier") or "")
+                tier_bg = {"high": "#15803d", "medium": "#b45309", "low": "#dc2626"}.get(tier, "#64748b")
+                badges.append(_badge_html(_format_conf_badge(ch), tier_bg, "#ffffff", max(13, font_px - 1)))
+                st.markdown("".join(badges), unsafe_allow_html=True)
                 cc1, cc2, cc3, cc4, cc5, cc6, cc7 = st.columns([0.45, 0.75, 1.2, 1.65, 0.65, 0.9, 0.95])
                 checked = cc1.checkbox("选", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
                 if c_imgs:
@@ -476,6 +503,11 @@ def main() -> None:
         status_filter = st.selectbox("筛选顶层状态", ["pending_review", "all", "approved", "identified", "skipped"])
         tier_filter = st.selectbox("按置信度筛选", ["all", "low", "medium", "high"], format_func=lambda k: {"all": "全部置信度", "low": "🔴 仅看低置信 (<55%)", "medium": "🟡 仅看中置信 (55~79%)", "high": "🟢 仅看高置信 (≥80%)"}[k])
         low_first = st.checkbox("低置信度优先置顶", value=True)
+        with st.expander("🎨 标记字号与底色自定义", expanded=False):
+            tag_font_px = st.slider("标记字号 (px)", min_value=12, max_value=24, value=16, step=1)
+            tag_main_bg = st.color_picker("进入检测框号底色", value="#1d4ed8")
+            tag_merge_bg = st.color_picker("去重合并框号底色", value="#ea580c")
+        tag_style = {"font_px": tag_font_px, "main_bg": tag_main_bg, "merge_bg": tag_merge_bg}
 
     conn = models.connect(db_path)
     try:
@@ -560,7 +592,7 @@ def main() -> None:
         for item in top_items:
             children = models.list_children(conn, item["id"])
             if children:
-                _render_group_card(conn, item, children, tier_filter=tier_filter)
+                _render_group_card(conn, item, children, tier_filter=tier_filter, tag_style=tag_style)
             else:
                 _render_single_card(conn, item)
     finally:
