@@ -431,3 +431,28 @@ def test_confidence_scoring_tiers():
     }
     s_lo, t_lo, _ = compute_item_confidence(low_item)
     assert t_lo == "low" and s_lo < 0.30
+
+
+def test_import_from_external_crops_with_dedup(tmp_path: Path):
+    ext_dir = tmp_path / "workbuddy_crops"
+    ext_dir.mkdir()
+    red = np.full((180, 180, 3), 240, dtype=np.uint8)
+    cv2.circle(red, (90, 90), 65, (30, 40, 210), -1)
+    green = np.full((180, 180, 3), 240, dtype=np.uint8)
+    cv2.circle(green, (90, 90), 65, (40, 200, 50), -1)
+    for name, arr in [("a1.jpg", red), ("a2.jpg", red), ("b1.jpg", green)]:
+        ok, buf = cv2.imencode(".jpg", arr)
+        assert ok
+        buf.tofile(str(ext_dir / name))
+
+    conn = models.connect(tmp_path / "ext.db")
+    svc = IdentifierService(
+        cropped_root=tmp_path / "cropped",
+        dedup_backend="phash",
+        dedup_threshold=0.90,
+        enable_char_gallery=False,
+    )
+    ids = svc.import_photos(conn, [ext_dir], from_crops=True, ip_scope="学マス")
+    assert len(ids) == 2
+    qtys = sorted(int(models.get_item(conn, i)["quantity"]) for i in ids)
+    assert qtys == [1, 2]

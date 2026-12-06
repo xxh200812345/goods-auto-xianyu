@@ -83,9 +83,14 @@ class IdentifierService:
         *,
         batch_id: str | None = None,
         auto_crop: bool = False,
+        from_crops: bool = False,
         ip_scope: str | None = None,
     ) -> list[int]:
-        """导入单张照片或目录中的图片到 items 表（状态 raw），返回新建 item_id 列表。"""
+        """导入单张照片或目录中的图片到 items 表（状态 raw），返回新建 item_id 列表。
+
+        当 `from_crops=True` 时，将输入目录视为「外部工具（如 WorkBuddy/手机抠图）已切好的单品图」，
+        自动执行去重合并复数并记录 quantity，后续识别阶段不再二次切图。
+        """
         batch = batch_id or datetime.now().strftime("%Y%m%d_%H%M%S")
         image_files = _expand_image_paths(paths)
         created_ids: list[int] = []
@@ -95,8 +100,46 @@ class IdentifierService:
         if resolved_ip:
             extra["ip_name"] = resolved_ip
 
+        if from_crops and len(image_files) > 1 and self.dedup_children:
+            # 将外部单品切图目录直接做全局去重并按代表图 + quantity 入库
+            src_parents = {p.parent for p in image_files}
+            if len(src_parents) == 1:
+                try:
+                    from src.identifier.dedup import deduplicate_crops
+
+                    dedup_out = self.cropped_root / batch / "_external_dedup"
+                    manifest = deduplicate_crops(
+                        next(iter(src_parents)),
+                        dedup_out,
+                        scope="global",
+                        backend=self.dedup_backend,
+                        threshold=self.dedup_threshold,
+                        save_gallery=False,
+                    )
+                    clusters = manifest.get("clusters") or []
+                    if clusters:
+                        for cl in clusters:
+                            rep = cl.get("representative")
+                            if not rep:
+                                continue
+                            qty = max(1, int(cl.get("count", 1)))
+                            created_ids.append(
+                                models.add_item(
+                                    conn,
+                                    [str(rep)],
+                                    batch_id=batch,
+                                    item_type="single",
+                                    sell_mode="single",
+                                    quantity=qty,
+                                    **extra,
+                                )
+                            )
+                        return created_ids
+                except Exception:
+                    pass
+
         for img_path in image_files:
-            if auto_crop:
+            if auto_crop and not from_crops:
                 cropped = crop_goods_photo(
                     img_path,
                     self.cropped_root / batch,
@@ -105,7 +148,11 @@ class IdentifierService:
                 for c_path in cropped:
                     created_ids.append(models.add_item(conn, [str(c_path)], batch_id=batch, **extra))
             else:
-                created_ids.append(models.add_item(conn, [str(img_path)], batch_id=batch, **extra))
+                item_extra = dict(extra)
+                if from_crops:
+                    item_extra.setdefault("item_type", "single")
+                    item_extra.setdefault("sell_mode", "single")
+                created_ids.append(models.add_item(conn, [str(img_path)], batch_id=batch, **item_extra))
         return created_ids
 
     def identify_item(

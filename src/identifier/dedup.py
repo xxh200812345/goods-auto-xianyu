@@ -205,6 +205,7 @@ def deduplicate_crops(
     embedder_kwargs: dict[str, Any] | None = None,
     threshold: float = 0.79,
     min_pair_margin: float = 0.06,
+    color_gate_threshold: float = 0.55,
     copy_representatives: bool = True,
     save_gallery: bool = True,
 ) -> dict[str, Any]:
@@ -242,6 +243,12 @@ def deduplicate_crops(
 
         features = emb.embed(pil_images)
         sim_matrix = np.clip(features @ features.T, -1.0, 1.0)
+        if color_gate_threshold > 0 and len(pil_images) > 1:
+            color_sim = _compute_hsv_color_similarity(pil_images)
+            # 颜色直方图门控：阻止 DINOv2 把“同规格圆吧唧但发色/底色完全不同的两个角色”误合并
+            mismatch = color_sim < color_gate_threshold
+            np.fill_diagonal(mismatch, False)
+            sim_matrix = np.where(mismatch, np.minimum(sim_matrix, color_sim), sim_matrix)
         index_clusters = _average_linkage_cluster(
             sim_matrix,
             threshold=threshold,
@@ -377,6 +384,22 @@ def _average_linkage_cluster(
         del clusters[j]
 
     return clusters
+
+
+def _compute_hsv_color_similarity(images: list[Image.Image]) -> np.ndarray:
+    """计算每张切图中心 80% 区域的 HSV（色相×饱和度）直方图余弦相似度矩阵，抗反光且对发色/包装色敏感。"""
+    hists: list[np.ndarray] = []
+    for img in images:
+        rgb = np.asarray(img.resize((128, 128), Image.Resampling.BILINEAR), dtype=np.uint8)
+        crop = rgb[12:116, 12:116]
+        hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [24, 8], [0, 180, 0, 256]).reshape(-1).astype(np.float32)
+        norm = float(np.linalg.norm(hist))
+        if norm > 1e-8:
+            hist /= norm
+        hists.append(hist)
+    mat = np.vstack(hists)
+    return np.clip(mat @ mat.T, 0.0, 1.0)
 
 
 def _estimate_sharpness(image: Image.Image) -> float:

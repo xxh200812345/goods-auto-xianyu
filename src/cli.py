@@ -84,6 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--batch", dest="batch_id", help="批次号（默认按当前时间生成）")
     p_imp.add_argument("--ip", dest="ip_scope", help="批次 IP 先验范围（如 にじさんじ / 彩虹社 / 学マス）")
     p_imp.add_argument("--crop", action="store_true", help="导入阶段即切分为父组 + 子单品")
+    p_imp.add_argument("--from-crops", action="store_true", help="导入外部工具（如 WorkBuddy/手机抠图）已切好的单品图文件夹，自动去重计数量且不再二次切图")
+    p_imp.add_argument("--dedup-backend", choices=list_dedup_backends(), default=None, help="去重后端（默认 dinov2，无显卡可传 phash）")
     p_imp.add_argument("--crop-backend", choices=list_backends(), default=None, help="切图检测后端")
 
     # 2. identify
@@ -158,12 +160,16 @@ def main(argv: list[str] | None = None) -> int:
     conn = models.connect(args.db)
     try:
         if args.command == "import":
-            svc = IdentifierService(crop_backend=args.crop_backend)
+            svc = IdentifierService(
+                crop_backend=args.crop_backend,
+                dedup_backend=args.dedup_backend,
+            )
             ids = svc.import_photos(
                 conn,
                 args.paths,
                 batch_id=args.batch_id,
                 auto_crop=args.crop,
+                from_crops=args.from_crops,
                 ip_scope=args.ip_scope,
             )
             console.print(f"[green]已导入 {len(ids)} 条商品[/green] (IDs: {ids})")
