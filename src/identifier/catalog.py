@@ -168,6 +168,41 @@ _SHINYCOLORS_CHARACTERS: tuple[CharacterEntry, ...] = (
     CharacterEntry("郁田はるき", "郁田春希", "shinycolors", ("Ikuta Haruki", "はるき"), "コメティック"),
 )
 
+_ENSTARS_CHARACTERS: tuple[CharacterEntry, ...] = (
+    CharacterEntry("朔間零", "朔间零", "enstars", ("Sakuma Rei", "零"), "UNDEAD"),
+    CharacterEntry("羽風薫", "羽风薰", "enstars", ("Hakaze Kaoru", "薫"), "UNDEAD"),
+    CharacterEntry("大神晃牙", "大神晃牙", "enstars", ("Ogami Koga", "晃牙"), "UNDEAD"),
+    CharacterEntry("乙狩アドニス", "乙狩阿多尼斯", "enstars", ("Otogari Adonis", "アドニス"), "UNDEAD"),
+    CharacterEntry("月永レオ", "月永雷欧", "enstars", ("Tsukinaga Leo", "レオ"), "Knights"),
+    CharacterEntry("瀬名泉", "濑名泉", "enstars", ("Sena Izumi", "泉"), "Knights"),
+    CharacterEntry("朔間凛月", "朔间凛月", "enstars", ("Sakuma Ritsu", "凛月"), "Knights"),
+    CharacterEntry("鳴上嵐", "鸣上岚", "enstars", ("Narukami Arashi", "嵐"), "Knights"),
+    CharacterEntry("朱桜司", "朱樱司", "enstars", ("Suou Tsukasa", "司"), "Knights"),
+    CharacterEntry("天城燐音", "天城磷音", "enstars", ("Amagi Rinne", "燐音"), "Crazy:B"),
+    CharacterEntry("HiMERU", "HiMERU", "enstars", ("ひめる",), "Crazy:B"),
+    CharacterEntry("桜河こはく", "樱河琥珀", "enstars", ("Oukawa Kohaku", "こはく"), "Crazy:B"),
+    CharacterEntry("椎名ニキ", "椎名丹希", "enstars", ("Shiina Niki", "ニキ"), "Crazy:B"),
+    CharacterEntry("天城一彩", "天城一彩", "enstars", ("Amagi Hiiro", "一彩"), "ALKALOID"),
+    CharacterEntry("白鳥藍良", "白鸟蓝良", "enstars", ("Shiratori Aira", "藍良"), "ALKALOID"),
+    CharacterEntry("礼瀬マヨイ", "礼濑真宵", "enstars", ("Ayase Mayoi", "マヨイ"), "ALKALOID"),
+    CharacterEntry("風早巽", "风早巽", "enstars", ("Kazehaya Tatsumi", "巽"), "ALKALOID"),
+    CharacterEntry("乱凪砂", "乱凪砂", "enstars", ("Ran Nagisa", "凪砂"), "Eden"),
+    CharacterEntry("巴日和", "巴日和", "enstars", ("Tomoe Hiyori", "日和"), "Eden"),
+    CharacterEntry("七種茨", "七种茨", "enstars", ("Saegusa Ibara", "茨"), "Eden"),
+    CharacterEntry("漣ジュン", "涟纯", "enstars", ("Sazanami Jun", "ジュン"), "Eden"),
+    CharacterEntry("斎宮宗", "斋宫宗", "enstars", ("Itsuki Shu", "宗"), "Valkyrie"),
+    CharacterEntry("影片みか", "影片美伽", "enstars", ("Kagehira Mika", "みか"), "Valkyrie"),
+    CharacterEntry("守沢千秋", "守泽千秋", "enstars", ("Morisawa Chiaki", "千秋"), "流星隊"),
+    CharacterEntry("深海奏汰", "深海奏汰", "enstars", ("Shinkai Kanata", "奏汰"), "流星隊"),
+    CharacterEntry("逆先夏目", "逆先夏目", "enstars", ("Sakasaki Natsume", "夏目"), "Switch"),
+    CharacterEntry("天祥院英智", "天祥院英智", "enstars", ("Tenshouin Eichi", "英智"), "fine"),
+    CharacterEntry("日々樹渉", "日日树涉", "enstars", ("Hibiki Wataru", "渉"), "fine"),
+    CharacterEntry("氷鷹北斗", "冰鹰北斗", "enstars", ("Hidaka Hokuto", "北斗"), "Trickstar"),
+    CharacterEntry("明星スバル", "明星昴流", "enstars", ("Akehoshi Subaru", "スバル"), "Trickstar"),
+    CharacterEntry("衣更真緒", "衣更真绪", "enstars", ("Isara Mao", "真緒"), "Trickstar"),
+    CharacterEntry("遊木真", "游木真", "enstars", ("Yuuki Makoto",), "Trickstar"),
+)
+
 BUILTIN_PROFILES: dict[str, IPProfile] = {
     "nijisanji": IPProfile(
         key="nijisanji",
@@ -189,6 +224,13 @@ BUILTIN_PROFILES: dict[str, IPProfile] = {
         canonical_cn="偶像大师 闪耀色彩",
         aliases=("アイドルマスター シャイニーカラーズ", "シャニマス", "闪耀色彩", "偶像大师SC", "shinycolors", "sc"),
         characters=_SHINYCOLORS_CHARACTERS,
+    ),
+    "enstars": IPProfile(
+        key="enstars",
+        canonical_jp="あんさんぶるスターズ!!",
+        canonical_cn="偶像梦幻祭",
+        aliases=("あんさんぶるスターズ", "あんスタ", "偶像梦幻祭", "合奏", "enstars", "ensemble stars"),
+        characters=_ENSTARS_CHARACTERS,
     ),
 }
 

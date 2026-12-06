@@ -24,6 +24,50 @@ def _load_image_bytes(path_str: str) -> bytes | None:
     return None
 
 
+def _render_evidence_block(item: dict[str, Any], *, compact: bool = False) -> None:
+    """在审核卡片中展示煤炉以图搜图 Top-3 参考链接与角色特征库匹配依据，方便人工 1 秒核对。"""
+    cands = item.get("raw_candidates") or []
+    mercari_hits: list[dict[str, Any]] = []
+    char_hits: list[dict[str, Any]] = []
+    for c in cands:
+        if not isinstance(c, dict):
+            continue
+        src = str(c.get("source") or "")
+        if src == "char_gallery" and isinstance(c.get("matches"), list):
+            char_hits = c["matches"][:3]
+        elif (src in ("mercari_image_search", "google_lens") or c.get("link")) and c.get("title"):
+            mercari_hits.append(c)
+
+    if not mercari_hits and not char_hits:
+        return
+
+    lines: list[str] = []
+    if char_hits:
+        tags = [
+            f"`{m.get('canonical_cn') or m.get('canonical_jp')}` ({round(float(m.get('similarity', 0)) * 100)}%)"
+            for m in char_hits[:2]
+        ]
+        lines.append("**角色特征库 Top-2**：" + " / ".join(tags))
+
+    if mercari_hits:
+        for idx, h in enumerate(mercari_hits[:3], start=1):
+            title = str(h.get("title") or "").replace("[", "(").replace("]", ")")[:48]
+            link = str(h.get("link") or h.get("url") or "").strip()
+            price_jpy = h.get("price_jpy")
+            sold_tag = "已售" if h.get("is_sold") else "在售"
+            price_txt = f"¥{int(round(float(price_jpy))):,} JPY ({sold_tag})" if price_jpy else sold_tag
+            if link:
+                lines.append(f"{idx}. [{title}]({link}) — `{price_txt}`")
+            else:
+                lines.append(f"{idx}. {title} — `{price_txt}`")
+
+    if compact:
+        with st.expander("查看煤炉搜图 Top-3 参考依据", expanded=False):
+            st.markdown("\n".join(lines))
+    else:
+        st.markdown("\n".join(lines))
+
+
 def _render_single_card(conn, item: dict[str, Any]) -> None:
     iid = item["id"]
     with st.container(border=True):
@@ -52,6 +96,7 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                 else "暂无参考价"
             )
             st.info(ref_txt)
+            _render_evidence_block(item, compact=True)
 
             default_price = float(item.get("final_price") or item.get("suggested_price") or 0.0)
             default_qty = max(1, int(item.get("quantity") or 1))
@@ -155,6 +200,7 @@ def _render_group_card(conn, group: dict[str, Any], children: list[dict[str, Any
                     "series_name": g_series,
                     "quantity": c_qty,
                 }
+                _render_evidence_block(ch, compact=True)
 
         b_set, b_split = st.columns(2)
         if b_set.button("按整套出 (Set 批准，子项跳过)", key=f"btn_set_{gid}", type="primary", use_container_width=True):

@@ -42,15 +42,37 @@ class SurugayaAdapter:
             headers={"User-Agent": DEFAULT_UA},
         )
         try:
-            resp = http.get(
-                SURUGAYA_SEARCH_URL,
-                params={"category": "", "search_word": keyword},
-            )
-            resp.raise_for_status()
-            return parse_surugaya_html(resp.text, keyword=keyword, limit=limit)
+            queries = _build_surugaya_fallback_queries(keyword)
+            for q in queries:
+                resp = http.get(
+                    SURUGAYA_SEARCH_URL,
+                    params={"category": "", "search_word": q},
+                )
+                if resp.status_code == 404:
+                    continue
+                resp.raise_for_status()
+                items = parse_surugaya_html(resp.text, keyword=q, limit=limit)
+                if items:
+                    return items
+            return []
         finally:
             if own_client:
                 http.close()
+
+
+def _build_surugaya_fallback_queries(keyword: str) -> list[str]:
+    """骏河屋长词（尤其带 セット）容易 404，按原词 -> 去セット -> 精简前2词自动回退。"""
+    q0 = " ".join(keyword.split())
+    queries = [q0]
+    q1 = " ".join(tok for tok in q0.split() if tok not in ("セット", "まとめ", "全套"))
+    if q1 and q1 not in queries:
+        queries.append(q1)
+    parts = q1.split() if q1 else q0.split()
+    if len(parts) > 2:
+        q2 = " ".join(parts[:2])
+        if q2 not in queries:
+            queries.append(q2)
+    return queries
 
 
 def parse_surugaya_html(
