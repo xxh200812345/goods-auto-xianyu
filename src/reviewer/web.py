@@ -7,10 +7,12 @@
 """
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageOps
 import streamlit as st
 
 from src import models
@@ -54,9 +56,56 @@ def _backfill_missing_confidence(conn, items: list[dict[str, Any]]) -> None:
 
 
 def _load_image_bytes(path_str: str) -> bytes | None:
+    """读取图片并自动按 EXIF 方向矫正，确保竖拍/手机原图在审核台里方向正确。"""
     p = Path(path_str)
-    if p.is_file():
+    if not p.is_file():
+        return None
+    try:
+        with Image.open(p) as im:
+            oriented = ImageOps.exif_transpose(im)
+            if oriented.mode not in ("RGB", "RGBA"):
+                oriented = oriented.convert("RGB")
+            elif oriented.mode == "RGBA":
+                bg = Image.new("RGBA", oriented.size, (255, 255, 255, 255))
+                bg.alpha_composite(oriented)
+                oriented = bg.convert("RGB")
+            buf = io.BytesIO()
+            oriented.save(buf, format="JPEG", quality=90)
+            return buf.getvalue()
+    except Exception:
         return p.read_bytes()
+
+
+def _find_debug_overlay_path(group: dict[str, Any], children: list[dict[str, Any]]) -> Path | None:
+    """查找该合照对应的带切图框标质检图（*_debug.jpg），便于人工一眼排查漏切。"""
+    img_paths = group.get("image_paths") or []
+    if not img_paths:
+        return None
+    orig_stem = Path(img_paths[0]).stem
+    debug_name = f"{orig_stem}_debug.jpg"
+
+    search_dirs: list[Path] = []
+    # 1. 从子单品路径反推对应的切图目录
+    for ch in children:
+        c_imgs = ch.get("image_paths") or []
+        if c_imgs:
+            cp = Path(c_imgs[0]).parent
+            if cp.name == "representatives":
+                search_dirs.append(cp.parent.parent)
+            search_dirs.append(cp)
+            break
+    # 2. 按 batch_id / item_id 查找默认切图目录
+    batch_id = str(group.get("batch_id") or "").strip()
+    if batch_id:
+        search_dirs.append(Path("data") / "cropped" / batch_id / f"item_{group['id']}")
+        search_dirs.append(Path("data") / "cropped" / batch_id)
+    # 3. 兼容已有批处理质检目录
+    search_dirs.append(Path("data") / "cropped" / "batch_47_dino")
+
+    for d in search_dirs:
+        cand = d / debug_name
+        if cand.is_file():
+            return cand
     return None
 
 
@@ -209,11 +258,18 @@ def _render_group_card(
         c_img, c_meta = st.columns([1, 2.2])
         with c_img:
             img_paths = group.get("image_paths") or []
-            if img_paths:
-                data = _load_image_bytes(img_paths[0])
+            debug_path = _find_debug_overlay_path(group, children)
+            show_boxes = False
+            if debug_path is not None:
+                show_boxes = st.checkbox("显示切图框标（排查漏切）", value=True, key=f"dbg_{gid}")
+            display_path = str(debug_path) if (show_boxes and debug_path is not None) else (img_paths[0] if img_paths else "")
+            if display_path:
+                data = _load_image_bytes(display_path)
                 if data:
                     st.image(data, use_container_width=True)
             st.caption(f"状态: `{group['status']}` | 当前决策: `{group.get('sell_mode')}`")
+            if debug_path is not None and show_boxes:
+                st.caption("绿框为已自动切出区域，若桌面有未框中物品即为漏切")
 
         with c_meta:
             m1, m2, m3 = st.columns(3)
