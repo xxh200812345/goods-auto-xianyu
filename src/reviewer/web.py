@@ -307,11 +307,18 @@ def _render_single_card(conn, item: dict[str, Any]) -> None:
                 st.rerun()
 
 
-def _badge_html(text: str, bg: str, fg: str = "#ffffff", font_px: int = 16) -> str:
+def _badge_html(
+    text: str,
+    bg: str,
+    fg: str = "#111827",
+    font_px: int = 15,
+    border: str | None = None,
+) -> str:
+    bdr = f"border:1px solid {border};" if border else ""
     return (
-        f'<span style="display:inline-block;background:{bg};color:{fg};'
-        f'font-size:{font_px}px;font-weight:700;padding:3px 10px;border-radius:6px;'
-        f'margin:0 6px 4px 0;line-height:1.35;">{text}</span>'
+        f'<span style="display:inline-block;background:{bg};color:{fg};{bdr}'
+        f'font-size:{font_px}px;font-weight:600;padding:2px 9px;border-radius:6px;'
+        f'margin:0 6px 4px 0;line-height:1.4;vertical-align:middle;">{text}</span>'
     )
 
 
@@ -323,10 +330,10 @@ def _render_group_card(
     tier_filter: str = "all",
     tag_style: dict[str, Any] | None = None,
 ) -> None:
-    style = tag_style or {"font_px": 16, "main_bg": "#1d4ed8", "merge_bg": "#ea580c"}
+    style = tag_style or {"font_px": 15, "main_bg": "#0f172a", "main_fg": "#ffe600"}
     font_px = int(style["font_px"])
     main_bg = str(style["main_bg"])
-    merge_bg = str(style["merge_bg"])
+    main_fg = str(style["main_fg"])
     gid = group["id"]
     total_pieces = sum(max(1, int(c.get("quantity") or 1)) for c in children)
     child_sum = round(
@@ -355,16 +362,19 @@ def _render_group_card(
                     st.image(data, use_container_width=True)
             st.caption(f"状态: `{group['status']}` | 当前决策: `{group.get('sell_mode')}`")
             if dedup_trace:
-                entered_badges = "".join(_badge_html(t, main_bg, "#ffffff", font_px) for t in dedup_trace["entered_tags"])
+                entered_badges = "".join(_badge_html(t, main_bg, main_fg, font_px) for t in dedup_trace["entered_tags"])
                 if dedup_trace["merged_map"]:
-                    merged_badges = "".join(_badge_html(m, merge_bg, "#ffffff", max(13, font_px - 1)) for m in dedup_trace["merged_map"])
+                    merged_badges = "".join(
+                        _badge_html(m, "#f1f5f9", "#334155", max(12, font_px - 1), border="#cbd5e1")
+                        for m in dedup_trace["merged_map"]
+                    )
                 else:
-                    merged_badges = _badge_html("无合并（全部独立）", "#475569", "#ffffff", max(13, font_px - 1))
+                    merged_badges = _badge_html("无合并（全部独立）", "#f8fafc", "#64748b", max(12, font_px - 1), border="#e2e8f0")
                 st.markdown(
-                    f'<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:10px 12px;margin-top:6px;">'
-                    f'<div style="font-size:{font_px}px;font-weight:700;margin-bottom:6px;">切图追踪（共切出 {dedup_trace["total_crops"]} 框）</div>'
-                    f'<div style="margin-bottom:6px;"><span style="font-size:{max(13, font_px - 1)}px;font-weight:600;margin-right:6px;">进入检测：</span>{entered_badges}</div>'
-                    f'<div><span style="font-size:{max(13, font_px - 1)}px;font-weight:600;margin-right:6px;">去重合并：</span>{merged_badges}</div>'
+                    f'<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;margin-top:6px;">'
+                    f'<div style="font-size:{font_px}px;font-weight:700;color:#0f172a;margin-bottom:6px;">切图去向追踪（共 {dedup_trace["total_crops"]} 框）</div>'
+                    f'<div style="margin-bottom:6px;"><span style="font-size:{max(12, font_px - 1)}px;color:#475569;margin-right:6px;">进入检测</span>{entered_badges}</div>'
+                    f'<div><span style="font-size:{max(12, font_px - 1)}px;color:#475569;margin-right:6px;">去重归并</span>{merged_badges}</div>'
                     f'</div>',
                     unsafe_allow_html=True,
                 )
@@ -408,29 +418,39 @@ def _render_group_card(
             for ch in visible_children:
                 cid = ch["id"]
                 c_imgs = ch.get("image_paths") or []
-                badges: list[str] = [_badge_html(f"子项 #{cid}", "#334155", "#ffffff", font_px)]
+                parts: list[str] = [
+                    f'<span style="font-size:{font_px}px;font-weight:700;color:#0f172a;margin-right:8px;">子项 #{cid}</span>'
+                ]
                 if c_imgs:
                     fname = Path(c_imgs[0]).name
                     t_info = (dedup_trace.get("by_rep_name") or {}).get(fname)
                     if t_info:
-                        badges.append(_badge_html(f"原图框 {t_info['rep_tag']}", main_bg, "#ffffff", font_px))
+                        parts.append(_badge_html(f"原图框 {t_info['rep_tag']}", main_bg, main_fg, font_px))
                         if t_info["dropped_tags"]:
-                            badges.append(
+                            parts.append(
                                 _badge_html(
-                                    f"已合并 {' '.join(t_info['dropped_tags'])} (sim≥{t_info['min_sim']})",
-                                    merge_bg,
-                                    "#ffffff",
-                                    max(13, font_px - 1),
+                                    f"归并 {' '.join(t_info['dropped_tags'])} · sim≥{t_info['min_sim']}",
+                                    "#f1f5f9",
+                                    "#334155",
+                                    max(12, font_px - 1),
+                                    border="#cbd5e1",
                                 )
                             )
                         else:
-                            badges.append(_badge_html("独立未合并", "#0f766e", "#ffffff", max(13, font_px - 1)))
+                            parts.append(_badge_html("独立", "#f8fafc", "#64748b", max(12, font_px - 1), border="#e2e8f0"))
                     else:
-                        badges.append(_badge_html(f"原图框 {_crop_tag(fname)}", main_bg, "#ffffff", font_px))
+                        parts.append(_badge_html(f"原图框 {_crop_tag(fname)}", main_bg, main_fg, font_px))
+
+                # 语义色严格只留给置信度（柔和浅底 + 深色文字，克制清爽不杂乱）
                 tier = str(ch.get("confidence_tier") or "")
-                tier_bg = {"high": "#15803d", "medium": "#b45309", "low": "#dc2626"}.get(tier, "#64748b")
-                badges.append(_badge_html(_format_conf_badge(ch), tier_bg, "#ffffff", max(13, font_px - 1)))
-                st.markdown("".join(badges), unsafe_allow_html=True)
+                tier_palette = {
+                    "high": ("#dcfce7", "#166534", "#bbf7d0"),
+                    "medium": ("#fef3c7", "#92400e", "#fde68a"),
+                    "low": ("#fee2e2", "#991b1b", "#fecaca"),
+                }
+                t_bg, t_fg, t_bd = tier_palette.get(tier, ("#f1f5f9", "#475569", "#e2e8f0"))
+                parts.append(_badge_html(_format_conf_badge(ch), t_bg, t_fg, max(12, font_px - 1), border=t_bd))
+                st.markdown(f'<div style="margin:6px 0 4px;">{"".join(parts)}</div>', unsafe_allow_html=True)
                 cc1, cc2, cc3, cc4, cc5, cc6, cc7 = st.columns([0.45, 0.75, 1.2, 1.65, 0.65, 0.9, 0.95])
                 checked = cc1.checkbox("选", value=(ch["status"] != "skipped"), key=f"chk_{cid}")
                 if c_imgs:
@@ -503,11 +523,11 @@ def main() -> None:
         status_filter = st.selectbox("筛选顶层状态", ["pending_review", "all", "approved", "identified", "skipped"])
         tier_filter = st.selectbox("按置信度筛选", ["all", "low", "medium", "high"], format_func=lambda k: {"all": "全部置信度", "low": "🔴 仅看低置信 (<55%)", "medium": "🟡 仅看中置信 (55~79%)", "high": "🟢 仅看高置信 (≥80%)"}[k])
         low_first = st.checkbox("低置信度优先置顶", value=True)
-        with st.expander("🎨 标记字号与底色自定义", expanded=False):
-            tag_font_px = st.slider("标记字号 (px)", min_value=12, max_value=24, value=16, step=1)
-            tag_main_bg = st.color_picker("进入检测框号底色", value="#1d4ed8")
-            tag_merge_bg = st.color_picker("去重合并框号底色", value="#ea580c")
-        tag_style = {"font_px": tag_font_px, "main_bg": tag_main_bg, "merge_bg": tag_merge_bg}
+        with st.expander("🎨 标记字号与配色", expanded=False):
+            tag_font_px = st.slider("标记字号 (px)", min_value=12, max_value=22, value=15, step=1)
+            tag_main_bg = st.color_picker("框号标签底色", value="#0f172a")
+            tag_main_fg = st.color_picker("框号标签字色", value="#ffe600")
+        tag_style = {"font_px": tag_font_px, "main_bg": tag_main_bg, "main_fg": tag_main_fg}
 
     conn = models.connect(db_path)
     try:

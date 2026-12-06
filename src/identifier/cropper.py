@@ -427,8 +427,8 @@ def save_debug_overlay(
     canvas = image.copy()
     draw = ImageDraw.Draw(canvas)
     w, h = canvas.size
-    line_w = max(5, int(round(min(w, h) / 220)))
-    font_size = max(32, int(round(min(w, h) / 26)))
+    line_w = max(6, int(round(min(w, h) / 180)))
+    font_size = max(44, int(round(min(w, h) / 19)))
 
     font = None
     for fname in ("arialbd.ttf", "msyhbd.ttc", "arial.ttf"):
@@ -440,31 +440,35 @@ def save_debug_overlay(
     if font is None:
         font = ImageFont.load_default()
 
-    palette = [
-        (220, 38, 38),
-        (29, 78, 216),
-        (5, 150, 105),
-        (217, 119, 6),
-        (124, 58, 237),
-        (219, 39, 119),
-    ]
+    # 统一高对比专业配色：双层描边框（白外框 + 亮青内框）+ 纯黑底亮黄粗体编号，任何花哨二次元背景都极清晰
+    box_outer = (255, 255, 255)
+    box_inner = (0, 229, 255)
+    tag_bg = (15, 23, 42)
+    tag_fg = (255, 230, 0)
 
     for idx, box in enumerate(boxes, start=1):
-        color = palette[(idx - 1) % len(palette)]
-        draw.rectangle([box.x1, box.y1, box.x2, box.y2], outline=color, width=line_w)
-        tag = f"#{idx:02d}"
-        tb = draw.textbbox((box.x1, box.y1), tag, font=font)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        pad_x, pad_y = 12, 8
-        ty = max(0, box.y1 - th - pad_y * 2)
-        tx = min(max(0, box.x1), max(0, w - tw - pad_x * 2))
         draw.rectangle(
-            [tx, ty, tx + tw + pad_x * 2, ty + th + pad_y * 2],
-            fill=color,
-            outline=(255, 255, 255),
-            width=max(2, line_w // 2),
+            [box.x1 - 2, box.y1 - 2, box.x2 + 2, box.y2 + 2],
+            outline=box_outer,
+            width=line_w + 4,
         )
-        draw.text((tx + pad_x, ty + pad_y - 2), tag, fill=(255, 255, 255), font=font)
+        draw.rectangle([box.x1, box.y1, box.x2, box.y2], outline=box_inner, width=line_w)
+
+        tag = f"#{idx:02d}"
+        tb = draw.textbbox((0, 0), tag, font=font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        pad_x, pad_y = 14, 10
+        bw, bh = tw + pad_x * 2, th + pad_y * 2
+        tx = min(max(4, box.x1), max(4, w - bw - 4))
+        ty = box.y1 - bh - 4 if box.y1 - bh - 4 >= 4 else min(box.y1 + 6, max(4, h - bh - 4))
+        draw.rounded_rectangle(
+            [tx, ty, tx + bw, ty + bh],
+            radius=10,
+            fill=tag_bg,
+            outline=tag_fg,
+            width=max(3, line_w // 2),
+        )
+        draw.text((tx + pad_x - tb[0], ty + pad_y - tb[1]), tag, fill=tag_fg, font=font)
 
     header = f"backend={backend_name} | items={len(boxes)}"
     hb = draw.textbbox((12, 12), header, font=font)
